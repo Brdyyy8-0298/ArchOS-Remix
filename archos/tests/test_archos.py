@@ -1,0 +1,765 @@
+"""Comprehensive unit and subsystem integration tests for ArchOS."""
+
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+
+from archos.core.exceptions import PermissionDeniedError
+from archos.core.kernel import ArchOSKernel
+from archos.shell.executor import ExecContext
+
+
+def run_cmd(kernel: ArchOSKernel, cmd: str, stdin_text: str = "") -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    ctx = ExecContext(
+        kernel=kernel,
+        state=kernel.shell.state,
+        executor=kernel.shell.executor,
+        stdin=io.StringIO(stdin_text),
+        stdout=out,
+        stderr=err,
+        interactive=False,
+        prompt_fn=lambda _p: "y",
+        is_tty=False,
+    )
+    rc = kernel.shell.executor.execute_source(cmd, ctx)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestArchOS(unittest.TestCase):
+    def setUp(self) -> None:
+        self.kernel = ArchOSKernel()
+
+    def test_initial_fhs_structure_and_non_persistence(self) -> None:
+        required_dirs = [
+            "/bin", "/boot", "/dev", "/etc", "/home/user", "/lib", "/lib64",
+            "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin",
+            "/srv", "/sys", "/tmp", "/usr/bin", "/usr/include", "/usr/lib",
+            "/usr/local", "/usr/share", "/usr/sbin", "/var/cache", "/var/lib/pacman",
+            "/var/log", "/var/tmp",
+        ]
+        for d in required_dirs:
+            self.assertTrue(self.kernel.vfs.isdir(d), f"Missing FHS directory: {d}")
+
+        # Host filesystem must not be touched
+        marker = "archos_non_persist_test_marker_99123.txt"
+        rc, _, _ = run_cmd(self.kernel, f"echo secret > /tmp/{marker}")
+        self.assertEqual(rc, 0)
+        self.assertTrue(self.kernel.vfs.isfile(f"/tmp/{marker}"))
+        self.assertFalse(os.path.exists(f"/tmp/{marker}"))
+
+        # New kernel instance starts completely clean
+        fresh = ArchOSKernel()
+        self.assertFalse(fresh.vfs.exists(f"/tmp/{marker}"))
+
+    def test_shell_parsing_quotes_pipes_redirections_and_chaining(self) -> None:
+        rc, out, _ = run_cmd(self.kernel, "echo 'a   b' \"hello $USER\" > ~/test.txt && cat ~/test.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "a   b hello user")
+
+        rc, out, _ = run_cmd(self.kernel, "echo line2 >> ~/test.txt && wc -l < ~/test.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "2")
+
+        # Pipes + grep + sort + uniq
+        rc, out, _ = run_cmd(
+            self.kernel,
+            "printf 'banana\\napple\\nbanana\\ncherry\\n' | sort | uniq -c | grep banana",
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("2 banana", out)
+
+        # Command substitution & arithmetic
+        rc, out, _ = run_cmd(self.kernel, "X=$((6 * 7)); echo \"ans=$X who=$(whoami)\"")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "ans=42 who=user")
+
+        # Conditional && and ||
+        rc, out, _ = run_cmd(self.kernel, "false && echo no || echo fallback")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "fallback")
+
+        # stderr redirection & 2>&1
+        rc, out, err = run_cmd(self.kernel, "cat /no/such/file 2> ~/err.txt; cat ~/err.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("No such file or directory", out)
+
+        rc, out, err = run_cmd(self.kernel, "cat /no/such/file 2>&1 | grep -o 'No such file'")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "No such file")
+        self.assertEqual(err, "")
+
+    def test_shell_scripting_if_for_while_and_functions(self) -> None:
+        script = """
+        greet() {
+            echo "hi $1"
+        }
+        for item in one two three; do
+            if [ "$item" = "two" ]; then
+                greet "$item"
+            fi
+        done
+        i=0
+        while [ $i -lt 3 ]; do
+            i=$((i + 1))
+        done
+        echo "count=$i"
+        """
+        rc, out, err = run_cmd(self.kernel, script)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines(), ["hi two", "count=3"])
+
+    def test_wildcards_and_symlinks(self) -> None:
+        run_cmd(self.kernel, "mkdir -p ~/wtest && touch ~/wtest/a.py ~/wtest/b.py ~/wtest/c.txt")
+        rc, out, _ = run_cmd(self.kernel, "echo ~/wtest/*.py")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "/home/user/wtest/a.py /home/user/wtest/b.py")
+
+        rc, out, _ = run_cmd(self.kernel, "ln -s /home/user/wtest/a.py ~/wtest/link.py && readlink ~/wtest/link.py")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "/home/user/wtest/a.py")
+
+    def test_permissions_and_ownership(self) -> None:
+        run_cmd(self.kernel, "echo secret > ~/priv.txt && chmod 600 ~/priv.txt")
+        # Regular user cannot read /etc/shadow or /root
+        rc, _, err = run_cmd(self.kernel, "cat /etc/shadow")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Permission denied", err)
+
+        # Remove read permission from own file
+        run_cmd(self.kernel, "chmod 000 ~/priv.txt")
+        rc, _, err = run_cmd(self.kernel, "cat ~/priv.txt")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Permission denied", err)
+
+        # Root via sudo can read it
+        rc, out, _ = run_cmd(self.kernel, "sudo cat ~/priv.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "secret")
+
+        # Restore permission using symbolic chmod
+        run_cmd(self.kernel, "chmod u+rw ~/priv.txt")
+        rc, out, _ = run_cmd(self.kernel, "cat ~/priv.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "secret")
+
+    def test_user_management_and_switching(self) -> None:
+        rc, _, err = run_cmd(self.kernel, "sudo useradd -m -G wheel alice")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.kernel.vfs.isdir("/home/alice"))
+        passwd_txt = self.kernel.vfs.read_file("/etc/passwd", bypass_perm=True)
+        self.assertIn("alice:x:", passwd_txt)
+
+        rc, out, _ = run_cmd(self.kernel, "groups alice")
+        self.assertEqual(rc, 0)
+        self.assertIn("wheel", out)
+
+        # Switch to root via sudo -u or su (root can su without password)
+        rc, out, _ = run_cmd(self.kernel, "sudo su -c 'whoami' alice")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "alice")
+
+        # Chown to alice
+        run_cmd(self.kernel, "touch ~/owned.txt && sudo chown alice:alice ~/owned.txt")
+        node = self.kernel.vfs.stat("/home/user/owned.txt", bypass_perm=True)
+        self.assertEqual(node.uid, self.kernel.users.get_user("alice").uid)
+
+        # Delete user
+        rc, _, _ = run_cmd(self.kernel, "sudo userdel -r alice")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.kernel.vfs.exists("/home/alice"))
+
+    def test_pacman_catalog_search_deps_conflicts_and_upgrades(self) -> None:
+        # Catalog has 200+ packages
+        self.assertGreaterEqual(len(self.kernel.pacman.repo_mgr.packages), 200)
+
+        # Non-root cannot install
+        rc, _, err = run_cmd(self.kernel, "pacman -S --noconfirm tree")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("root", err)
+
+        # Search repositories
+        rc, out, _ = run_cmd(self.kernel, "pacman -Ss neovim")
+        self.assertEqual(rc, 0)
+        self.assertIn("extra/neovim", out)
+
+        # Dependency resolution: installing neovim installs luajit, libuv, msgpack-c, tree-sitter
+        rc, out, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm neovim")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.kernel.pacman.db.is_installed("neovim"))
+        self.assertTrue(self.kernel.pacman.db.is_installed("luajit"))
+        self.assertTrue(self.kernel.vfs.isfile("/usr/bin/nvim"))
+
+        # Reverse dependency protection: cannot remove luajit while neovim depends on it
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -R --noconfirm luajit")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("breaks dependency", err)
+
+        # Conflict detection: iptables is installed; installing iptables-nft must fail
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm iptables-nft")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("conflict", err)
+
+        # Upgrade detection and -Syu
+        rc, out, _ = run_cmd(self.kernel, "pacman -Qu")
+        self.assertEqual(rc, 0)
+        self.assertIn("curl", out)
+
+        rc, out, _ = run_cmd(self.kernel, "sudo pacman -Syu --noconfirm")
+        self.assertEqual(rc, 0)
+        self.assertIn("(upgrading) curl", out)
+
+        # No more upgrades
+        rc, _, _ = run_cmd(self.kernel, "pacman -Qu")
+        self.assertNotEqual(rc, 0)
+
+        # -F file database query & -Qo local owner
+        rc, out, _ = run_cmd(self.kernel, "pacman -Qo /usr/bin/nvim")
+        self.assertEqual(rc, 0)
+        self.assertIn("owned by neovim", out)
+
+        rc, out, _ = run_cmd(self.kernel, "pacman -F cowsay")
+        self.assertEqual(rc, 0)
+        self.assertIn("extra/cowsay", out)
+
+    def test_transaction_rollback_on_failure(self) -> None:
+        # Inject an error during _install_single to verify atomic rollback
+        orig = self.kernel.tx_engine._install_single
+
+        def failing_install(spec, reason):
+            if spec.name == "cowsay":
+                raise RuntimeError("simulated disk write failure")
+            return orig(spec, reason)
+
+        self.kernel.tx_engine._install_single = failing_install
+        try:
+            rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm cowsay")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("rolled back", err)
+            # Dependency `perl` (if newly added) or `cowsay` must not remain half-installed
+            self.assertFalse(self.kernel.pacman.db.is_installed("cowsay"))
+            self.assertFalse(self.kernel.vfs.exists("/usr/bin/cowsay"))
+        finally:
+            self.kernel.tx_engine._install_single = orig
+
+    def test_end_to_end_neovim_lifecycle_and_restart_clean_state(self) -> None:
+        # 1. Verify nvim unavailable initially
+        rc, _, err = run_cmd(self.kernel, "nvim --version")
+        self.assertEqual(rc, 127)
+        self.assertIn("command not found", err)
+        self.assertIn("sudo pacman -S neovim", err)
+
+        # 2. Install neovim
+        rc, _, _ = run_cmd(self.kernel, "sudo pacman -S --noconfirm neovim")
+        self.assertEqual(rc, 0)
+        rc, out, _ = run_cmd(self.kernel, "which nvim")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "/usr/bin/nvim")
+
+        # 3. Edit/create file via nvim non-tty fallback
+        rc, _, _ = run_cmd(self.kernel, "nvim ~/hello_nvim.txt", stdin_text="Hello from Neovim!\n")
+        self.assertEqual(rc, 0)
+
+        # 4. Verify file exists and contains edited content
+        rc, out, _ = run_cmd(self.kernel, "cat ~/hello_nvim.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "Hello from Neovim!")
+
+        # 5. Remove neovim and unused dependencies (-Rns)
+        rc, _, _ = run_cmd(self.kernel, "sudo pacman -Rns --noconfirm neovim")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.kernel.pacman.db.is_installed("neovim"))
+        self.assertFalse(self.kernel.pacman.db.is_installed("luajit"))
+
+        # 6. Verify nvim command is unavailable again
+        rc, _, err = run_cmd(self.kernel, "nvim")
+        self.assertEqual(rc, 127)
+        self.assertIn("command not found", err)
+
+        # 7-9. Restart environment and verify original clean state
+        restarted = ArchOSKernel()
+        self.assertFalse(restarted.vfs.exists("/home/user/hello_nvim.txt"))
+        self.assertFalse(restarted.pacman.db.is_installed("neovim"))
+
+    def test_services_and_networking_integration(self) -> None:
+        # Install nginx and verify service lifecycle + curl integration
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm nginx")
+        self.assertEqual(rc, 0, err)
+
+        # Initially stopped -> curl localhost refused
+        rc, _, err = run_cmd(self.kernel, "curl http://localhost")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Connection refused", err)
+
+        # Start nginx -> curl succeeds & ss shows port 80
+        rc, _, _ = run_cmd(self.kernel, "sudo systemctl start nginx")
+        self.assertEqual(rc, 0)
+        rc, out, _ = run_cmd(self.kernel, "curl http://localhost")
+        self.assertEqual(rc, 0)
+        self.assertIn("Welcome to nginx", out)
+
+        rc, out, _ = run_cmd(self.kernel, "ss")
+        self.assertEqual(rc, 0)
+        self.assertIn(":80", out)
+
+    def test_xfce_installation_xinitrc_and_xfconf_xml(self) -> None:
+        # Before installing Xorg/XFCE4, startx fails cleanly
+        rc, _, err = run_cmd(self.kernel, "startx")
+        self.assertNotEqual(rc, 0)
+
+        # Install full XFCE4 stack and goodies via pacman
+        rc, _, err = run_cmd(
+            self.kernel,
+            "sudo pacman -S --noconfirm xfce4 xfce4-goodies xorg-server xorg-xinit shelly",
+        )
+        self.assertEqual(rc, 0, err)
+
+        for pkg in ("xfce4", "xfce4-goodies", "xfwm4", "xfce4-panel", "xfdesktop", "thunar", "mousepad", "shelly", "xorg-xinit"):
+            self.assertTrue(self.kernel.pacman.db.is_installed(pkg), f"{pkg} should be installed")
+
+        for bin_path in ("/usr/bin/startx", "/usr/bin/startx.sh", "/usr/bin/startxfce4", "/usr/bin/xfwm4", "/usr/bin/thunar", "/usr/bin/shelly"):
+            self.assertTrue(self.kernel.vfs.isfile(bin_path), f"Missing binary {bin_path}")
+
+        # .xinitrc parsing
+        from archos.desktop.session import DesktopSession, parse_xinitrc
+
+        rc, _, err = run_cmd(self.kernel, 'echo "export XDG_SESSION_TYPE=x11\nexec startxfce4" > ~/.xinitrc')
+        self.assertEqual(rc, 0, err)
+        raw_xinitrc = self.kernel.vfs.read_file("/home/user/.xinitrc", bypass_perm=True)
+        env_up, target = parse_xinitrc(raw_xinitrc)
+        self.assertEqual(env_up.get("XDG_SESSION_TYPE"), "x11")
+        self.assertEqual(target, "startxfce4")
+
+        # Initialize desktop session -> creates ~/.config/xfce4/ XML hierarchy
+        sess = DesktopSession(self.kernel)
+        xml_dir = "/home/user/.config/xfce4/xfconf/xfce-perchannel-xml"
+        for ch in ("xfce4-panel", "xfwm4", "xsettings", "xfce4-desktop", "xfce4-session", "xfce4-power-manager"):
+            self.assertTrue(self.kernel.vfs.isfile(f"{xml_dir}/{ch}.xml"), f"Missing {ch}.xml")
+
+        # xfconf-query CLI queries and mutates XML config
+        rc, _, err = run_cmd(self.kernel, "xfconf-query -c xfce4-panel -p /panels/panel-1/position -s bottom")
+        self.assertEqual(rc, 0, err)
+        rc, out, _ = run_cmd(self.kernel, "xfconf-query -c xfce4-panel -p /panels/panel-1/position")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "bottom")
+
+        # Panel customization via DesktopSession events persists to XML
+        sess.dispatch_event({"type": "panel.togglePlugin", "payload": {"plugin": "showdesktop"}})
+        self.assertIn("showdesktop", sess.xfconf.get_snapshot()["panel"]["plugins"])
+        sess.dispatch_event({"type": "session.logout", "payload": {"action": "logout"}})
+        self.assertFalse(sess.active)
+
+    def test_xfwm4_windows_and_xfce_applications_vfs_integration(self) -> None:
+        from archos.desktop.session import DesktopSession
+
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm xfce4 xfce4-goodies xorg-server xorg-xinit")
+        self.assertEqual(rc, 0, err)
+
+        sess = DesktopSession(self.kernel)
+
+        # Launch Thunar -> create folder via UI action -> verify in VFS & desktop icons
+        win_thunar = sess.launch_app("thunar", args=["/home/user/Desktop"])
+        self.assertIsNotNone(win_thunar)
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_thunar.id, "action": "mkdir", "name": "Projects"}})
+        self.assertTrue(self.kernel.vfs.isdir("/home/user/Desktop/Projects"))
+        self.assertTrue(any(ic["name"] == "Projects" for ic in sess.desktop_icons))
+
+        # Launch Mousepad -> write and save file -> read back via cat
+        win_pad = sess.launch_app("mousepad")
+        self.assertIsNotNone(win_pad)
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_pad.id, "action": "updateContent", "content": "XFCE note line 1\n"}})
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_pad.id, "action": "saveAs", "path": "~/xfce_note.txt"}})
+        rc, out, _ = run_cmd(self.kernel, "cat ~/xfce_note.txt")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "XFCE note line 1")
+
+        # Launch xfce4-terminal -> run command -> writes into VFS
+        win_term = sess.launch_app("xfce4-terminal")
+        self.assertIsNotNone(win_term)
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "echo gui_term_ok > ~/from_xfce_term.txt"}})
+        self.assertTrue(self.kernel.vfs.isfile("/home/user/from_xfce_term.txt"))
+
+        # Launch Settings -> switch dark theme & workspace count
+        win_set = sess.launch_app("xfce4-appearance-settings")
+        self.assertIsNotNone(win_set)
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_set.id, "action": "updateXfconf", "channel": "xsettings", "prop": "/Net/ThemeName", "value": "Arc-Dark"}})
+        self.assertTrue(sess.xfconf.get_snapshot()["appearance"]["darkMode"])
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_set.id, "action": "updateXfconf", "channel": "xfwm4", "prop": "/general/workspace_count", "value": 6}})
+        self.assertEqual(sess.wm.workspace_count, 6)
+
+        # XFWM4 move, resize, snap, minimize, maximize, workspace switching, Alt+Tab
+        sess.dispatch_event({"type": "wm.snap", "payload": {"winId": win_pad.id, "side": "left", "screenW": 1280, "screenH": 720}})
+        self.assertEqual(win_pad.snap, "left")
+        self.assertEqual(win_pad.width, 640)
+        sess.dispatch_event({"type": "wm.altTab", "payload": {"reverse": False}})
+        self.assertIsNotNone(sess.wm.focused_id)
+        sess.dispatch_event({"type": "wm.switchWorkspace", "payload": {"workspace": 2}})
+        self.assertEqual(sess.wm.active_workspace, 2)
+
+        # Orage calendar + Screenshooter + Ristretto
+        win_orage = sess.launch_app("orage")
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_orage.id, "action": "addEvent", "title": "Kernel Build", "date": "2026-12-06", "time": "15:30"}})
+        self.assertTrue(any(e["title"] == "Kernel Build" for e in sess.xfconf.get_orage_events()))
+
+        win_shot = sess.launch_app("xfce4-screenshooter")
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_shot.id, "action": "capture"}})
+        saved_shot = win_shot.data.get("lastSaved", "")
+        self.assertTrue(saved_shot.endswith(".svg"))
+        self.assertTrue(self.kernel.vfs.isfile(saved_shot))
+
+        win_ris = sess.launch_app("ristretto")
+        sess.dispatch_event({"type": "app.action", "payload": {"winId": win_ris.id, "action": "setAsWallpaper"}})
+        self.assertTrue(sess.xfconf.get_snapshot()["desktop"]["wallpaper"].endswith(".svg"))
+
+    def test_shelly_gui_app_store_end_to_end_pacman_integration(self) -> None:
+        from archos.applications.shelly import ShellyController
+        from archos.desktop.session import DesktopSession
+
+        # 1. Install Shelly via pacman
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm shelly")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.kernel.vfs.isfile("/usr/bin/shelly"))
+        self.assertTrue(self.kernel.vfs.isfile("/usr/share/applications/shelly.desktop"))
+
+        # 2. Launch Shelly controller and verify 10 dynamic categories
+        shelly = ShellyController(self.kernel)
+        st = shelly.get_state()
+        self.assertEqual(len(st["categories"]), 10)
+        self.assertEqual(st["updatesCount"], len(self.kernel.resolver.find_upgrades()))
+        self.assertGreaterEqual(st["updatesCount"], 1)
+
+        # 3. Search firefox and inspect details
+        shelly.handle_action("search", {"query": "firefox"})
+        st = shelly.get_state()
+        self.assertTrue(any(p["name"] == "firefox" for p in st["results"]))
+
+        shelly.handle_action("openDetails", {"package": "firefox"})
+        st = shelly.get_state()
+        self.assertEqual(st["detail"]["name"], "firefox")
+        self.assertFalse(st["detail"]["installed"])
+
+        # 4. Install firefox through Shelly -> updates pacman DB, VFS, and XFCE app menu
+        shelly.handle_action("prepareInstall", {"package": "firefox"})
+        self.assertIsNotNone(shelly.get_state()["pendingAction"])
+        shelly.handle_action("confirmTransaction")
+        self.assertIsNone(shelly.get_state()["errorMessage"])
+        self.assertTrue(self.kernel.pacman.db.is_installed("firefox"))
+        self.assertTrue(self.kernel.vfs.isfile("/usr/bin/firefox"))
+        self.assertTrue(self.kernel.vfs.isfile("/usr/share/applications/firefox.desktop"))
+
+        sess = DesktopSession(self.kernel)
+        self.assertTrue(any(a["bin"] == "firefox" for a in sess.scan_applications()))
+
+        # 5. Remove firefox via Shelly -> pacman -Q fails & binary removed
+        shelly.handle_action("prepareRemove", {"package": "firefox"})
+        shelly.handle_action("confirmTransaction")
+        self.assertFalse(self.kernel.pacman.db.is_installed("firefox"))
+        self.assertFalse(self.kernel.vfs.isfile("/usr/bin/firefox"))
+
+        rc, _, _ = run_cmd(self.kernel, "pacman -Q firefox")
+        self.assertNotEqual(rc, 0)
+
+        # 6. Conflict & insufficient disk space error handling
+        shelly.handle_action("prepareInstall", {"package": "iptables-nft"})
+        self.assertIn("conflict", (shelly.get_state()["errorMessage"] or "").lower())
+
+        orig_disk = self.kernel.config.disk_total_kb
+        self.kernel.config.disk_total_kb = 1  # Force insufficient simulated disk space
+        try:
+            shelly.handle_action("prepareInstall", {"package": "blender"})
+            self.assertIn("disk space", (shelly.get_state()["errorMessage"] or "").lower())
+        finally:
+            self.kernel.config.disk_total_kb = orig_disk
+
+    def test_xfce_terminal_interactive_ansi_and_wm_rebalance_behaviors(self) -> None:
+        import sys
+        from unittest.mock import patch
+        from archos.desktop.session import DesktopSession
+
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm xfce4 xorg-server xorg-xinit")
+        self.assertEqual(rc, 0, err)
+
+        sess = DesktopSession(self.kernel)
+        setattr(self.kernel, "_active_desktop_session", sess)
+        try:
+            win_term = sess.launch_app("xfce4-terminal")
+            self.assertIsNotNone(win_term)
+
+            # 1. Commands preserve ANSI SGR colors via is_tty=True
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "fastfetch"}})
+            joined = "\n".join(win_term.data["lines"])
+            self.assertIn("\x1b[", joined)
+            self.assertIn("ArchOS", joined)
+
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "ls -la /etc"}})
+            self.assertTrue(any("pacman.conf" in ln for ln in win_term.data["lines"]))
+
+            # 2. Persistent cwd across consecutive commands in xfce4-terminal
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "cd /etc"}})
+            self.assertEqual(win_term.data["cwd"], "/etc")
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "pwd"}})
+            self.assertEqual(win_term.data["lines"][-1], "/etc")
+
+            # 3. Fullscreen TTY apps degrade safely without blocking even when stdin/stdout isatty() is True
+            with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True):
+                sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "htop"}})
+            self.assertTrue(any("Tasks:" in ln or "htop" in ln for ln in win_term.data["lines"]))
+
+            # 4. Launching a GUI app from terminal opens on active XFCE desktop instead of blocking
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "thunar /etc"}})
+            self.assertTrue(any(w.app_id == "thunar" for w in sess.wm.windows))
+
+            # 5. Interrupt (^C), empty Enter, and Clear
+            before_len = len(win_term.data["lines"])
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "interrupt", "input": "sleep 99"}})
+            self.assertEqual(len(win_term.data["lines"]), before_len + 1)
+            self.assertIn("^C", win_term.data["lines"][-1])
+
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": ""}})
+            self.assertEqual(len(win_term.data["lines"]), before_len + 2)
+
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "clear"}})
+            self.assertEqual(win_term.data["lines"], [])
+
+            # 6. XFWM4 bounded z-index rebalancing, minimize/restore, maximize/drag-unmaximize, atomic resize
+            win_other = sess.wm.windows[-1]
+            for i in range(60):
+                sess.dispatch_event({"type": "wm.focus", "payload": {"winId": win_term.id if i % 2 == 0 else win_other.id}})
+            self.assertLessEqual(max(w.z_index for w in sess.wm.windows), 10 + len(sess.wm.windows))
+
+            sess.dispatch_event({"type": "wm.maximize", "payload": {"winId": win_term.id}})
+            self.assertTrue(win_term.maximized)
+            sess.dispatch_event({"type": "wm.move", "payload": {"winId": win_term.id, "x": 120, "y": 40}})
+            self.assertFalse(win_term.maximized)
+            self.assertEqual((win_term.x, win_term.y), (120, 40))
+
+            sess.dispatch_event({"type": "wm.resize", "payload": {"winId": win_term.id, "x": 90, "y": 40, "width": 680, "height": 410}})
+            self.assertEqual((win_term.x, win_term.y, win_term.width, win_term.height), (90, 40, 680, 410))
+
+            sess.dispatch_event({"type": "wm.minimize", "payload": {"winId": win_term.id}})
+            self.assertTrue(win_term.minimized)
+            sess.dispatch_event({"type": "wm.toggleTask", "payload": {"winId": win_term.id}})
+            self.assertFalse(win_term.minimized)
+            self.assertEqual(sess.wm.focused_id, win_term.id)
+        finally:
+            setattr(self.kernel, "_active_desktop_session", None)
+
+    def test_single_action_cross_app_and_vfs_synchronization(self) -> None:
+        from archos.desktop.session import DesktopSession
+
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm xfce4 xfce4-goodies xorg-server xorg-xinit shelly")
+        self.assertEqual(rc, 0, err)
+
+        sess = DesktopSession(self.kernel)
+        setattr(self.kernel, "_active_desktop_session", sess)
+        try:
+            # 1. Open Thunar at /home/user/Desktop and xfce4-terminal + settings + power-manager
+            win_thunar = sess.launch_app("thunar", args=["/home/user/Desktop"])
+            win_term = sess.launch_app("xfce4-terminal")
+            win_settings = sess.launch_app("xfce4-settings-manager")
+            win_power = sess.launch_app("xfce4-power-manager")
+            self.assertIsNotNone(win_thunar)
+            self.assertIsNotNone(win_term)
+            self.assertIsNotNone(win_settings)
+            self.assertIsNotNone(win_power)
+
+            # 2. Single command in terminal creates directory & file -> Thunar & desktop icons update immediately
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": win_term.id, "action": "runCommand", "command": "mkdir -p ~/Desktop/SyncDir && touch ~/Desktop/sync_file.txt"},
+            })
+            thunar_names = {e["name"] for e in win_thunar.data["entries"]}
+            self.assertIn("SyncDir", thunar_names)
+            self.assertIn("sync_file.txt", thunar_names)
+            self.assertTrue(any(ic["name"] == "SyncDir" for ic in sess.desktop_icons))
+
+            # 3. Single delete action in Thunar -> terminal immediately observes deletion
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": win_thunar.id, "action": "delete", "path": "/home/user/Desktop/SyncDir"},
+            })
+            self.assertNotIn("SyncDir", {e["name"] for e in win_thunar.data["entries"]})
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": win_term.id, "action": "runCommand", "command": "test -d ~/Desktop/SyncDir && echo EXISTS || echo GONE"},
+            })
+            self.assertEqual(win_term.data["lines"][-1], "GONE")
+
+            # 4. Terminal deletes directory currently open in Thunar -> Thunar immediately falls back to existing parent
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_thunar.id, "action": "mkdir", "name": "TempSub"}})
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_thunar.id, "action": "navigate", "path": "/home/user/Desktop/TempSub"}})
+            self.assertEqual(win_thunar.data["path"], "/home/user/Desktop/TempSub")
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "rm -rf ~/Desktop/TempSub"}})
+            self.assertEqual(win_thunar.data["path"], "/home/user/Desktop")
+
+            # 5. Terminal xfconf-query updates workspace count & power profile -> WM, Settings, and Power Manager update immediately
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": win_term.id, "action": "runCommand", "command": "xfconf-query -c xfwm4 -p /general/workspace_count -s 6"},
+            })
+            self.assertEqual(sess.wm.workspace_count, 6)
+            self.assertEqual(win_settings.data["snapshot"]["xfwm4"]["workspaceCount"], 6)
+
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": win_settings.id, "action": "updateXfconf", "channel": "xfce4-power-manager", "prop": "/xfce4-power-manager/power-profile", "value": "performance"},
+            })
+            self.assertEqual(win_power.data["power"]["profile"], "performance")
+
+            # 6. Install a package in terminal -> Shelly, desktop app menu, and Thunar (/usr/bin) update immediately
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_thunar.id, "action": "navigate", "path": "/usr/bin"}})
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": win_term.id, "action": "runCommand", "command": "sudo pacman -S --noconfirm firefox"}})
+            self.assertIn("firefox", {e["name"] for e in win_thunar.data["entries"]})
+            self.assertTrue(any(a["bin"] == "firefox" for a in sess.scan_applications()))
+
+            # 7. Workspace switch, minimize/restore, close happen immediately on single event
+            sess.dispatch_event({"type": "wm.switchWorkspace", "payload": {"workspace": 3}})
+            self.assertEqual(sess.wm.active_workspace, 3)
+            self.assertIsNone(sess.wm.focused_id)
+            sess.dispatch_event({"type": "wm.switchWorkspace", "payload": {"workspace": 0}})
+            sess.dispatch_event({"type": "wm.close", "payload": {"winId": win_power.id}})
+            self.assertIsNone(sess.wm.get(win_power.id))
+        finally:
+            setattr(self.kernel, "_active_desktop_session", None)
+
+    def test_xfce_terminal_full_interactive_workflow_completion_history_and_editors(self) -> None:
+        from archos.desktop.session import DesktopSession
+
+        rc, _, err = run_cmd(self.kernel, "sudo pacman -S --noconfirm xfce4 xorg-server xorg-xinit")
+        self.assertEqual(rc, 0, err)
+
+        # Seed CLI history before launching XFCE
+        u = self.kernel.users.current_user
+        self.kernel.shell.history.add("uname -a", u.home, u.uid, u.gid)
+
+        sess = DesktopSession(self.kernel)
+        setattr(self.kernel, "_active_desktop_session", sess)
+        try:
+            t1 = sess.launch_app("xfce4-terminal")
+            t2 = sess.launch_app("xfce4-terminal")
+            thunar = sess.launch_app("thunar", args=["/home/user"])
+            self.assertIsNotNone(t1)
+            self.assertIsNotNone(t2)
+            self.assertIsNotNone(thunar)
+
+            def term_run(win, cmd: str) -> None:
+                sess.dispatch_event({"type": "app.action", "payload": {"winId": win.id, "action": "runCommand", "command": cmd}})
+
+            # Shared CLI history visible immediately in newly opened terminal
+            self.assertIn("uname -a", t1.data["history"])
+
+            # Core workflow: pwd, mkdir, cd, touch, echo >, cat, ls -la
+            term_run(t1, "pwd")
+            self.assertEqual(t1.data["lines"][-1], "/home/user")
+            term_run(t1, "mkdir -p ~/Projects/Demo")
+            term_run(t1, "cd ~/Projects/Demo")
+            self.assertEqual(t1.data["cwd"], "/home/user/Projects/Demo")
+            # Shared shell state CWD updated for CLI/new terminals while t2 keeps its own cwd
+            self.assertEqual(self.kernel.shell.state.cwd, "/home/user/Projects/Demo")
+            self.assertEqual(t2.data["cwd"], "/home/user")
+
+            term_run(t1, "touch hello.txt")
+            term_run(t1, 'echo "Hello from ArchOS" > hello.txt')
+            term_run(t1, "cat hello.txt")
+            self.assertEqual(t1.data["lines"][-1], "Hello from ArchOS")
+
+            # Append, input redirection, pipes, chaining, variables, aliases
+            term_run(t1, 'echo "Second line" >> hello.txt')
+            term_run(t1, "cat < hello.txt | grep ArchOS | wc -l")
+            self.assertEqual(t1.data["lines"][-1].strip(), "1")
+            term_run(t1, "alias greet='echo hi_alias' && greet")
+            self.assertEqual(t1.data["lines"][-1], "hi_alias")
+            term_run(t1, "cd - >/dev/null && pwd")
+            self.assertEqual(t1.data["lines"][-1], "/home/user")
+            term_run(t1, "cd ~/Projects/Demo")
+
+            # Shared history across both terminals and `history` builtin
+            self.assertIn("cat hello.txt", t2.data["history"])
+            term_run(t2, "history | tail -n 5")
+            self.assertTrue(any("cd ~/Projects/Demo" in ln for ln in t2.data["lines"][-6:]))
+
+            # Tab completion: single path match
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": t1.id, "action": "complete", "input": "cat hel", "cursorPos": 7},
+            })
+            self.assertIsNotNone(t1.data["completion"])
+            self.assertEqual(t1.data["completion"]["input"], "cat hello.txt ")
+            self.assertEqual(t1.data["completion"]["cursorPos"], len("cat hello.txt "))
+
+            # Tab completion: command + $VAR + multiple candidates list
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": t1.id, "action": "complete", "input": "echo $HOSTN", "cursorPos": 11},
+            })
+            self.assertEqual(t1.data["completion"]["input"], "echo $HOSTNAME ")
+
+            before_lines = len(t1.data["lines"])
+            term_run(t1, "touch alpha.txt beta.txt")
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": t1.id, "action": "complete", "input": "cat ", "cursorPos": 4},
+            })
+            self.assertGreater(len(t1.data["lines"]), before_lines)
+            self.assertTrue(any("alpha.txt" in ln and "hello.txt" in ln for ln in t1.data["lines"][-5:]))
+
+            # Multiline continuation & Ctrl+C interrupt
+            term_run(t1, 'echo "unclosed')
+            self.assertTrue(bool(t1.data["pendingBuffer"]))
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": t1.id, "action": "interrupt", "input": "still typing"},
+            })
+            self.assertEqual(t1.data["pendingBuffer"], "")
+            self.assertEqual(t1.data["lastExitCode"], 130)
+            self.assertIn("^C", t1.data["lines"][-1])
+
+            # Interactive nano editor opens, saves directly to VFS, syncs with Thunar, and closes
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": thunar.id, "action": "navigate", "path": "/home/user/Projects/Demo"}})
+            term_run(t1, "nano edited.txt")
+            self.assertIsNotNone(t1.data["editor"])
+            self.assertEqual(t1.data["editor"]["kind"], "nano")
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": t1.id, "action": "editorSave", "path": "edited.txt", "content": "Saved from nano", "closeAfter": True},
+            })
+            self.assertIsNone(t1.data["editor"])
+            self.assertIn("edited.txt", {e["name"] for e in thunar.data["entries"]})
+            term_run(t1, "cat edited.txt")
+            self.assertEqual(t1.data["lines"][-1], "Saved from nano")
+
+            # Installing vim via pacman enables interactive vim embedded editor
+            term_run(t1, "sudo pacman -S --noconfirm vim")
+            term_run(t1, "vim hello.txt")
+            self.assertIsNotNone(t1.data["editor"])
+            self.assertEqual(t1.data["editor"]["kind"], "vim")
+            self.assertIn("Hello from ArchOS", t1.data["editor"]["content"])
+            sess.dispatch_event({
+                "type": "app.action",
+                "payload": {"winId": t1.id, "action": "editorSave", "path": "hello.txt", "content": "Edited in vim", "closeAfter": True},
+            })
+            self.assertIsNone(t1.data["editor"])
+            term_run(t1, "cat hello.txt")
+            self.assertEqual(t1.data["lines"][-1], "Edited in vim")
+
+            # Thunar deletion immediately visible in terminal
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": thunar.id, "action": "delete", "path": "/home/user/Projects/Demo/edited.txt"}})
+            term_run(t1, "ls")
+            self.assertNotIn("edited.txt", t1.data["lines"][-1])
+
+            # Ctrl+D (EOF) closes t2; chained `exit 0` closes t1
+            sess.dispatch_event({"type": "app.action", "payload": {"winId": t2.id, "action": "eof"}})
+            self.assertIsNone(sess.wm.get(t2.id))
+            term_run(t1, "true && exit 0")
+            self.assertIsNone(sess.wm.get(t1.id))
+        finally:
+            setattr(self.kernel, "_active_desktop_session", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

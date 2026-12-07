@@ -1,0 +1,6 @@
+{
+  "name": "ArchOS",
+  "description": "A full-featured Arch Linux-inspired operating system simulator in Python 3 featuring a virtual FHS filesystem, Bash-like shell, Pacman package manager, interactive editors, and system utilities.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
