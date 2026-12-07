@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import { XfceAppWindowBody } from "./XfceApps";
 import type { UiLayoutMode } from "./DesktopAppsExtra";
+import { getIconThemePalette } from "./iconTheme";
 import { useViewport } from "../../hooks/useViewport";
 import type { GuiEventSender, XfceAppEntry, XfceGuiState, XfceWindowState } from "../../types/desktop";
 
@@ -479,10 +480,12 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
   const onTitlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const sess = dragSessionRef.current;
     if (!sess || sess.pointerId !== e.pointerId) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
     const dx = e.clientX - sess.startX;
     const dy = e.clientY - sess.startY;
     if (!sess.moved) {
-      if (Math.hypot(dx, dy) < (sess.wasMaximized ? 6 : 2)) return;
+      const threshold = e.pointerType === "touch" ? 8 : sess.wasMaximized ? 6 : 2;
+      if (Math.hypot(dx, dy) < threshold) return;
       sess.moved = true;
     }
 
@@ -674,11 +677,21 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
     ? "bg-[#e2e2e2] text-[#222222] border-[#b3b3b3]"
     : "bg-[#262a31] text-slate-100 border-[#171a1f]";
 
+  const iconPalette = getIconThemePalette(xfconf.appearance.iconTheme, xfconf.appearance.folderColor);
+  const systrayPx = Math.max(12, Math.min(24, xfconf.panel.systrayIconSize ?? 16));
+
   const launcherIcon = (cmd: string) => {
-    if (cmd === "thunar") return <Folder className="w-4 h-4 text-amber-400" />;
-    if (cmd === "xfce4-terminal") return <Terminal className="w-4 h-4 text-sky-400" />;
-    if (cmd === "mousepad") return <FileText className="w-4 h-4 text-emerald-400" />;
-    if (cmd === "shelly") return <ShoppingBag className="w-4 h-4 text-cyan-400" />;
+    if (cmd === "thunar") {
+      return (
+        <Folder
+          className="w-4 h-4"
+          style={{ color: iconPalette.folderColor, fill: iconPalette.folderFill }}
+        />
+      );
+    }
+    if (cmd === "xfce4-terminal") return <Terminal className="w-4 h-4" style={{ color: iconPalette.terminalColor }} />;
+    if (cmd === "mousepad") return <FileText className="w-4 h-4" style={{ color: iconPalette.editorColor }} />;
+    if (cmd === "shelly") return <ShoppingBag className="w-4 h-4" style={{ color: iconPalette.storeColor }} />;
     return <AppWindow className="w-4 h-4" />;
   };
 
@@ -891,10 +904,19 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
             }
 
             if (plugin === "systray") {
+              const trayIconStyle: React.CSSProperties = {
+                width: `${Math.min(18, Math.round(systrayPx * 0.65))}px`,
+                height: `${Math.min(18, Math.round(systrayPx * 0.65))}px`,
+              };
               return (
-                <div key={`${plugin}-${pIdx}`} className={`flex ${vertical ? "flex-col" : "flex-row"} items-center gap-1.5 px-1.5 shrink-0`}>
-                  <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                  <Volume2 className="w-3.5 h-3.5 opacity-85" />
+                <div
+                  key={`${plugin}-${pIdx}`}
+                  className={`flex ${vertical ? "flex-col" : "flex-row"} items-center gap-1.5 px-1.5 shrink-0 ${
+                    xfconf.panel.systrayShowFrame ? "border border-current/25 rounded" : ""
+                  }`}
+                >
+                  <Wifi style={{ ...trayIconStyle, color: iconPalette.trayAccent }} />
+                  <Volume2 style={{ ...trayIconStyle, color: iconPalette.trayColor }} className="opacity-85" />
                   {xfconf.power.showTrayIcon && (
                     <button
                       type="button"
@@ -902,7 +924,7 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
                       className="inline-flex items-center gap-0.5 hover:text-sky-400 cursor-pointer"
                       title={`Battery: ${xfconf.power.batteryPct}%`}
                     >
-                      <Battery className="w-3.5 h-3.5 text-emerald-400" />
+                      <Battery style={{ ...trayIconStyle, color: iconPalette.trayAccent }} />
                     </button>
                   )}
                   <button
@@ -1331,10 +1353,29 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
                   isSel ? "bg-[#3584e4]/65 ring-1 ring-white/50" : "hover:bg-white/10"
                 }`}
               >
-                {ic.kind === "home" && <Home style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-sky-300 drop-shadow" />}
+                {ic.kind === "home" && (
+                  <Home
+                    style={{
+                      width: sz * 0.72,
+                      height: sz * 0.72,
+                      color: iconPalette.isPapirus ? iconPalette.folderColor : "#7dd3fc",
+                    }}
+                    className="drop-shadow"
+                  />
+                )}
                 {ic.kind === "filesystem" && <HardDrive style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-slate-200 drop-shadow" />}
                 {ic.kind === "trash" && <Trash2 style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-slate-200 drop-shadow" />}
-                {ic.kind === "folder" && <Folder style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-amber-400 drop-shadow" />}
+                {ic.kind === "folder" && (
+                  <Folder
+                    style={{
+                      width: sz * 0.72,
+                      height: sz * 0.72,
+                      color: iconPalette.folderColor,
+                      fill: iconPalette.folderFill,
+                    }}
+                    className="drop-shadow"
+                  />
+                )}
                 {ic.kind === "file" && <File style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-slate-100 drop-shadow" />}
                 <span className={`${isMobile ? "text-xs" : "text-[11px]"} text-white font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] line-clamp-2 break-words`}>
                   {ic.name}
@@ -1465,7 +1506,7 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
                   className={`${
                     isMobile ? "h-10 px-2" : isTablet && isTouch ? "h-8 px-2" : "h-7 px-2"
                   } shrink-0 flex items-center gap-2 border-b ${
-                    isMobile ? "" : "cursor-grab active:cursor-grabbing"
+                    isMobile ? "" : "cursor-grab active:cursor-grabbing touch-none"
                   } select-none ${isFocused ? activeBarCls : inactiveBarCls}`}
                 >
                   <div className="flex items-center gap-1 shrink-0">
@@ -1614,28 +1655,28 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
                       onPointerMove={onResizePointerMove}
                       onPointerUp={finishResize}
                       onPointerCancel={finishResize}
-                      className={`absolute left-0 top-7 bottom-2 ${isTouch ? "w-3" : "w-1.5"} cursor-ew-resize z-10`}
+                      className={`absolute left-0 top-7 bottom-2 ${isTouch ? "w-3" : "w-1.5"} cursor-ew-resize touch-none z-10`}
                     />
                     <div
                       onPointerDown={(e) => onResizePointerDown(win, { right: true }, e)}
                       onPointerMove={onResizePointerMove}
                       onPointerUp={finishResize}
                       onPointerCancel={finishResize}
-                      className={`absolute right-0 top-7 bottom-2 ${isTouch ? "w-3" : "w-1.5"} cursor-ew-resize z-10`}
+                      className={`absolute right-0 top-7 bottom-2 ${isTouch ? "w-3" : "w-1.5"} cursor-ew-resize touch-none z-10`}
                     />
                     <div
                       onPointerDown={(e) => onResizePointerDown(win, { bottom: true }, e)}
                       onPointerMove={onResizePointerMove}
                       onPointerUp={finishResize}
                       onPointerCancel={finishResize}
-                      className={`absolute left-2 right-3 bottom-0 ${isTouch ? "h-3" : "h-1.5"} cursor-ns-resize z-10`}
+                      className={`absolute left-2 right-3 bottom-0 ${isTouch ? "h-3" : "h-1.5"} cursor-ns-resize touch-none z-10`}
                     />
                     <div
                       onPointerDown={(e) => onResizePointerDown(win, { right: true, bottom: true }, e)}
                       onPointerMove={onResizePointerMove}
                       onPointerUp={finishResize}
                       onPointerCancel={finishResize}
-                      className={`absolute right-0 bottom-0 ${isTouch ? "w-6 h-6" : "w-4 h-4"} cursor-nwse-resize z-20`}
+                      className={`absolute right-0 bottom-0 ${isTouch ? "w-6 h-6" : "w-4 h-4"} cursor-nwse-resize touch-none z-20`}
                       title="Resize window"
                     />
                   </>

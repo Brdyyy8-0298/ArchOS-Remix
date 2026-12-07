@@ -57,6 +57,8 @@ def _default_channel_props() -> dict[str, dict[str, Any]]:
             "/panels/panel-1/leave-opacity": 94,
             "/panels/panel-1/plugin-ids": list(DEFAULT_PANEL_PLUGINS),
             "/panels/panel-1/launchers": list(DEFAULT_LAUNCHERS),
+            "/panels/panel-1/systray-icon-size": 24,
+            "/panels/panel-1/systray-show-frame": False,
         },
         "xfwm4": {
             "/general/theme": "Greybird",
@@ -73,6 +75,7 @@ def _default_channel_props() -> dict[str, dict[str, Any]]:
             "/Net/IconThemeName": "elementary-xfce",
             "/Gtk/FontName": "Plus Jakarta Sans 10",
             "/Xfce/DarkMode": False,
+            "/Papirus/FolderColor": "blue",
         },
         "xfce4-desktop": {
             "/backdrop/screen0/monitor0/workspace0/last-image": "/usr/share/backgrounds/xfce/xfce-stripes.svg",
@@ -104,6 +107,14 @@ def _default_channel_props() -> dict[str, dict[str, Any]]:
             "/last-view": "ThunarIconView",
             "/last-show-hidden": False,
             "/last-side-pane": "ThunarShortcutsPane",
+            "/shortcuts-icon-size": "THUNAR_ICON_SIZE_16",
+        },
+        "pointers": {
+            "/Pointers/ArchOS Virtual Mouse/Properties/Device_Enabled": 1,
+            "/Pointers/ArchOS Virtual Touchscreen/Properties/Device_Enabled": 1,
+            "/Pointers/ArchOS Virtual Touchscreen/Properties/libinput_Tapping_Enabled": 1,
+            "/Pointers/ArchOS Virtual Touchscreen/Properties/libinput_Send_Events_Mode_Enabled": "0, 0",
+            "/Pointers/ArchOS Virtual Touchscreen/Output": "Virtual-1",
         },
     }
 
@@ -338,6 +349,8 @@ class XfceConfigStore:
                 "leaveOpacity": int(panel.get("/panels/panel-1/leave-opacity", 94)),
                 "plugins": list(panel.get("/panels/panel-1/plugin-ids", DEFAULT_PANEL_PLUGINS)),
                 "launchers": list(panel.get("/panels/panel-1/launchers", DEFAULT_LAUNCHERS)),
+                "systrayIconSize": int(panel.get("/panels/panel-1/systray-icon-size", 24)),
+                "systrayShowFrame": bool(panel.get("/panels/panel-1/systray-show-frame", False)),
             },
             "xfwm4": {
                 "theme": xfwm4.get("/general/theme", "Greybird"),
@@ -352,6 +365,7 @@ class XfceConfigStore:
             "appearance": {
                 "gtkTheme": xset.get("/Net/ThemeName", "Greybird"),
                 "iconTheme": xset.get("/Net/IconThemeName", "elementary-xfce"),
+                "folderColor": str(xset.get("/Papirus/FolderColor", "blue")),
                 "fontName": xset.get("/Gtk/FontName", "Plus Jakarta Sans 10"),
                 "darkMode": bool(xset.get("/Xfce/DarkMode", False)),
             },
@@ -384,5 +398,6 @@ class XfceConfigStore:
                 "viewMode": thunar.get("/last-view", "ThunarIconView"),
                 "showHidden": bool(thunar.get("/last-show-hidden", False)),
                 "showSidebar": thunar.get("/last-side-pane", "ThunarShortcutsPane") != "None",
+                "shortcutsIconSize": str(thunar.get("/shortcuts-icon-size", "THUNAR_ICON_SIZE_16")),
             },
         }

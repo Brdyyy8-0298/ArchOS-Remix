@@ -860,6 +860,17 @@ def handle_app_action(session: DesktopSession, win: WindowState, action: str, pa
                 if channel == "xsettings" and prop == "/Net/ThemeName":
                     is_dark = "dark" in str(value).lower()
                     session.xfconf.set_property("xsettings", "/Xfce/DarkMode", is_dark)
+                if channel == "xsettings" and prop == "/Net/IconThemeName":
+                    from archos.desktop.papirus import find_theme_dir, rebuild_icon_cache, sync_gtk_icon_configs
+                    theme_name = str(value)
+                    sync_gtk_icon_configs(session.kernel, user.home, user.uid, user.gid, gids, theme_name)
+                    tdir = find_theme_dir(session.kernel, theme_name, user.home)
+                    if tdir:
+                        rebuild_icon_cache(session.kernel, tdir, user.uid, user.gid, gids, force=True)
+                if channel == "xsettings" and prop == "/Papirus/FolderColor":
+                    from archos.desktop.papirus import apply_folder_color
+                    cur_theme = str(session.xfconf.get_channel("xsettings").get("/Net/IconThemeName", "Papirus"))
+                    apply_folder_color(session.kernel, cur_theme, str(value), user.home, user.uid, user.gid, gids)
                 if channel == "xfwm4" and prop == "/general/workspace_count":
                     try:
                         session.wm.set_workspace_count(int(value))

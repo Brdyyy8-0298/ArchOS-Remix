@@ -170,7 +170,7 @@ def build_desktop_packages() -> list[PackageSpec]:
             inst_kb=1140,
             dl_kb=245,
             groups=("xfce4",),
-            cmds=("xfconf-query",),
+            cmds=("xfconf-query", "xfsettingsd", "gtk-update-icon-cache", "xfce-papirus-switch", "xinput", "evtest", "xfce-fix-touchscreen"),
         ),
         _p(
             "libxfce4ui",
@@ -484,12 +484,49 @@ def build_desktop_packages() -> list[PackageSpec]:
         _p(
             "papirus-icon-theme",
             "20240501-1",
-            "Papirus icon theme",
+            "Papirus icon theme (Papirus, Papirus-Dark, Papirus-Light)",
             depends=("gtk3",),
             inst_kb=88400,
             dl_kb=21400,
             lic="GPL-3.0-only",
             cat="desktop",
+            url="https://github.com/PapirusDevelopmentTeam/papirus-icon-theme",
+            files={
+                "/usr/share/icons/hicolor/index.theme": (
+                    "[Icon Theme]\nName=Hicolor\nComment=Fallback icon theme\n"
+                    "Hidden=true\nDirectories=16x16/apps,24x24/apps,48x48/apps\n"
+                ),
+                "/usr/share/icons/Papirus/index.theme": (
+                    "[Icon Theme]\nName=Papirus\nComment=Papirus icon theme for Linux\n"
+                    "Inherits=breeze,hicolor\nExample=folder\n"
+                    "Directories=16x16/places,24x24/panel,48x48/apps,48x48/places\n"
+                ),
+                "/usr/share/icons/Papirus/48x48/places/.folder-color": "blue\n",
+                "/usr/share/icons/Papirus-Dark/index.theme": (
+                    "[Icon Theme]\nName=Papirus-Dark\nComment=Papirus-Dark icon theme for Linux\n"
+                    "Inherits=Papirus,breeze-dark,hicolor\nExample=folder\n"
+                    "Directories=16x16/places,24x24/panel,48x48/apps,48x48/places\n"
+                ),
+                "/usr/share/icons/Papirus-Dark/48x48/places/.folder-color": "blue\n",
+                "/usr/share/icons/Papirus-Light/index.theme": (
+                    "[Icon Theme]\nName=Papirus-Light\nComment=Papirus-Light icon theme for Linux\n"
+                    "Inherits=Papirus,breeze,hicolor\nExample=folder\n"
+                    "Directories=16x16/places,24x24/panel,48x48/apps,48x48/places\n"
+                ),
+                "/usr/share/icons/Papirus-Light/48x48/places/.folder-color": "blue\n",
+            },
+        ),
+        _p(
+            "papirus-folders",
+            "1.13.1-1",
+            "Script that allows changing the color of folders in Papirus icon theme",
+            depends=("papirus-icon-theme", "bash"),
+            cmds=("papirus-folders",),
+            inst_kb=128,
+            dl_kb=32,
+            lic="MIT",
+            cat="desktop",
+            url="https://github.com/PapirusDevelopmentTeam/papirus-folders",
         ),
 
         # XFCE4 Metapackage / Group

@@ -760,6 +760,190 @@ class TestArchOS(unittest.TestCase):
         finally:
             setattr(self.kernel, "_active_desktop_session", None)
 
+    def test_papirus_icon_theme_switcher_end_to_end_and_idempotency(self) -> None:
+        from archos.desktop.session import DesktopSession
+
+        rc_xfce, _, err_xfce = run_cmd(self.kernel, "sudo pacman -S --noconfirm xfce4 xorg-server xorg-xinit")
+        self.assertEqual(rc_xfce, 0, err_xfce)
+
+        u = self.kernel.users.current_user
+        gids = self.kernel.users.get_user_gids(u.username)
+
+        # Pre-seed existing GTK 3 config to ensure existing keys are preserved
+        self.kernel.vfs.makedirs(f"{u.home}/.config/gtk-3.0", mode=0o755, uid=u.uid, gid=u.gid, exist_ok=True, bypass_perm=True)
+        self.kernel.vfs.write_file(
+            f"{u.home}/.config/gtk-3.0/settings.ini",
+            "[Settings]\ngtk-font-name = Noto Sans 10\ngtk-application-prefer-dark-theme = 1\n",
+            mode=0o644,
+            uid=u.uid,
+            gid=u.gid,
+            gids=gids,
+            bypass_perm=True,
+        )
+
+        # Phase 1: Discovery before install
+        rc, out, err = run_cmd(self.kernel, "xfce-papirus-switch --inspect")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("not installed", out)
+
+        # Phase 2 & 3: Switch to Papirus-Dark with teal folder color + Flatpak override
+        sess = DesktopSession(self.kernel)
+        setattr(self.kernel, "_active_desktop_session", sess)
+        try:
+            rc, out, err = run_cmd(self.kernel, "xfce-papirus-switch --theme Papirus-Dark --color teal --flatpak")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("[VERIFIED] /Net/IconThemeName=Papirus-Dark", out)
+            self.assertIn("hardcode-tray", out)
+
+            # Base Papirus and Papirus-Dark both installed
+            self.assertTrue(self.kernel.vfs.exists("/usr/share/icons/Papirus/index.theme"))
+            self.assertTrue(self.kernel.vfs.exists("/usr/share/icons/Papirus-Dark/index.theme"))
+            self.assertTrue(self.kernel.vfs.exists("/usr/share/icons/Papirus-Light/index.theme"))
+
+            # Xfconf verification via CLI
+            rc, q_out, err = run_cmd(self.kernel, "xfconf-query -c xsettings -p /Net/IconThemeName")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(q_out.strip(), "Papirus-Dark")
+
+            # Live DesktopSession snapshot updated
+            snap = sess.serialize()["xfconf"]
+            self.assertEqual(snap["appearance"]["iconTheme"], "Papirus-Dark")
+            self.assertEqual(snap["appearance"]["folderColor"], "teal")
+            self.assertEqual(snap["panel"]["systrayIconSize"], 24)
+            self.assertFalse(snap["panel"]["systrayShowFrame"])
+            self.assertEqual(snap["thunar"]["shortcutsIconSize"], "THUNAR_ICON_SIZE_16")
+
+            # GTK 2/3/4 sync preserved existing keys
+            gtk3 = self.kernel.vfs.read_file(f"{u.home}/.config/gtk-3.0/settings.ini", bypass_perm=True)
+            gtk4 = self.kernel.vfs.read_file(f"{u.home}/.config/gtk-4.0/settings.ini", bypass_perm=True)
+            gtk2 = self.kernel.vfs.read_file(f"{u.home}/.gtkrc-2.0", bypass_perm=True)
+            self.assertIn("gtk-icon-theme-name = Papirus-Dark", gtk3)
+            self.assertIn("gtk-font-name = Noto Sans 10", gtk3)
+            self.assertIn("gtk-icon-theme-name = Papirus-Dark", gtk4)
+            self.assertIn('gtk-icon-theme-name="Papirus-Dark"', gtk2)
+
+            # Non-zero icon-theme.cache created for theme, base Papirus, and hicolor
+            for cdir in ("/usr/share/icons/Papirus-Dark", "/usr/share/icons/Papirus", "/usr/share/icons/hicolor"):
+                cpath = f"{cdir}/icon-theme.cache"
+                self.assertTrue(self.kernel.vfs.exists(cpath), cpath)
+                self.assertGreater(len(self.kernel.vfs.read_file(cpath, bypass_perm=True)), 0)
+
+            # Flatpak override created
+            self.assertTrue(self.kernel.vfs.exists(f"{u.home}/.local/share/flatpak/overrides/global"))
+
+            # Idempotency & zero orphan daemons on re-run
+            rc2, _, err2 = run_cmd(self.kernel, "xfce-papirus-switch --theme Papirus-Dark --color teal")
+            self.assertEqual(rc2, 0, err2)
+            procs = [p.command for p in self.kernel.processes.list_processes()]
+            self.assertEqual(procs.count("xfsettingsd"), 1)
+            self.assertEqual(procs.count("xfce4-panel"), 1)
+
+            # Individual commands work directly: papirus-folders, xfconf-query --create -t string, gtk-update-icon-cache
+            rc3, _, err3 = run_cmd(self.kernel, "papirus-folders -C nordic --theme Papirus-Light")
+            self.assertEqual(rc3, 0, err3)
+            rc4, _, err4 = run_cmd(self.kernel, "xfconf-query -c xsettings -p /Net/IconThemeName -s Papirus-Light --create -t string")
+            self.assertEqual(rc4, 0, err4)
+            rc5, _, err5 = run_cmd(self.kernel, "gtk-update-icon-cache -f -t /usr/share/icons/Papirus-Light")
+            self.assertEqual(rc5, 0, err5)
+            self.assertEqual(sess.serialize()["xfconf"]["appearance"]["iconTheme"], "Papirus-Light")
+            self.assertEqual(sess.serialize()["xfconf"]["appearance"]["folderColor"], "nordic")
+        finally:
+            setattr(self.kernel, "_active_desktop_session", None)
+
+
+    def test_xfce_touchscreen_diagnosis_fix_and_reload_resiliency(self) -> None:
+        rc_xfce, _, err_xfce = run_cmd(self.kernel, "sudo pacman -S --noconfirm xfce4 xorg-server xorg-xinit")
+        self.assertEqual(rc_xfce, 0, err_xfce)
+
+        u = self.kernel.users.current_user
+
+        # 1. Verify evtest and xinput list enumerate the virtual touchscreen
+        rc, ev_out, err = run_cmd(self.kernel, "evtest /dev/input/event3")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("BTN_TOUCH", ev_out)
+
+        rc, list_out, err = run_cmd(self.kernel, "xinput list")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("ArchOS Virtual Touchscreen", list_out)
+        self.assertIn("id=11", list_out)
+
+        # 2. Simulate broken XFCE touchscreen state in Xfconf pointers channel
+        rc, _, err = run_cmd(
+            self.kernel,
+            'xfconf-query -c pointers -p "/Pointers/ArchOS Virtual Touchscreen/Properties/Device_Enabled" -s 0',
+        )
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cmd(
+            self.kernel,
+            'xfconf-query -c pointers -p "/Pointers/ArchOS Virtual Touchscreen/Properties/libinput_Tapping_Enabled" -s 0',
+        )
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cmd(
+            self.kernel,
+            'xfconf-query -c pointers -p "/Pointers/ArchOS Virtual Touchscreen/Output" -s ""',
+        )
+        self.assertEqual(rc, 0, err)
+
+        # Confirm xinput test reports disabled and emits no ButtonPress
+        rc_bad, bad_out, _ = run_cmd(self.kernel, "xinput test 11")
+        self.assertNotEqual(rc_bad, 0)
+        self.assertIn("disabled", bad_out.lower())
+        self.assertNotIn("button press   1", bad_out)
+
+        # Inspect mode reports issues without modifying config
+        rc_insp, insp_out, err = run_cmd(self.kernel, "xfce-fix-touchscreen --inspect")
+        self.assertEqual(rc_insp, 0, err)
+        self.assertIn("Device_Enabled=0", insp_out)
+        self.assertIn("libinput_Tapping_Enabled=0", insp_out)
+
+        # 3. Apply permanent fix
+        rc_fix, fix_out, err = run_cmd(self.kernel, "xfce-fix-touchscreen")
+        self.assertEqual(rc_fix, 0, err)
+        self.assertIn("[VERIFIED]", fix_out)
+
+        # 4. Assert Xfconf pointers.xml, Xorg rule, and XFCE autostart entry persisted
+        rc, q_en, _ = run_cmd(
+            self.kernel,
+            'xfconf-query -c pointers -p "/Pointers/ArchOS Virtual Touchscreen/Properties/Device_Enabled"',
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(q_en.strip(), "1")
+
+        rc, q_tap, _ = run_cmd(
+            self.kernel,
+            'xfconf-query -c pointers -p "/Pointers/ArchOS Virtual Touchscreen/Properties/libinput_Tapping_Enabled"',
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(q_tap.strip(), "1")
+
+        rc, q_out, _ = run_cmd(
+            self.kernel,
+            'xfconf-query -c pointers -p "/Pointers/ArchOS Virtual Touchscreen/Output"',
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(q_out.strip(), "Virtual-1")
+
+        xorg_conf = self.kernel.vfs.read_file("/etc/X11/xorg.conf.d/99-touchscreen.conf", bypass_perm=True)
+        self.assertIn('MatchIsTouchscreen "on"', xorg_conf)
+        self.assertIn('Driver "libinput"', xorg_conf)
+        self.assertIn('Option "Tapping" "on"', xorg_conf)
+
+        autostart = self.kernel.vfs.read_file(f"{u.home}/.config/autostart/fix-touchscreen.desktop", bypass_perm=True)
+        self.assertIn('ArchOS Virtual Touchscreen', autostart)
+        self.assertIn("OnlyShowIn=XFCE;", autostart)
+
+        # 5. Reload xfsettingsd --replace and verify resiliency + zero orphan daemons
+        rc_rel, _, err = run_cmd(self.kernel, "xfsettingsd --replace")
+        self.assertEqual(rc_rel, 0, err)
+        procs = [p.command for p in self.kernel.processes.list_processes()]
+        self.assertEqual(procs.count("xfsettingsd"), 1)
+
+        rc_ok, ok_out, err = run_cmd(self.kernel, "xinput test 11")
+        self.assertEqual(rc_ok, 0, err)
+        self.assertIn("button press   1", ok_out)
+        self.assertIn("button release 1", ok_out)
+
 
 if __name__ == "__main__":
     unittest.main()
+

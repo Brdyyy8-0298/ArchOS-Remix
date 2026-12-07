@@ -117,6 +117,8 @@ export interface XfceConfigSnapshot {
     leaveOpacity: number;
     plugins: string[];
     launchers: string[];
+    systrayIconSize?: number;
+    systrayShowFrame?: boolean;
   };
   xfwm4: {
     theme: string;
@@ -131,6 +133,7 @@ export interface XfceConfigSnapshot {
   appearance: {
     gtkTheme: string;
     iconTheme: string;
+    folderColor?: string;
     fontName: string;
     darkMode: boolean;
   };
@@ -163,6 +166,7 @@ export interface XfceConfigSnapshot {
     viewMode: string;
     showHidden: boolean;
     showSidebar: boolean;
+    shortcutsIconSize?: string;
   };
 }
 

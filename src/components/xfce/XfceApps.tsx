@@ -53,6 +53,7 @@ import { useViewport } from "../../hooks/useViewport";
 import { useTerminalInputBridge } from "../../hooks/useTerminalInputBridge";
 import { ShellyStore } from "../shelly/ShellyStore";
 import { FirefoxView, GimpView, type UiLayoutMode } from "./DesktopAppsExtra";
+import { getIconThemePalette, PAPIRUS_FOLDER_HEX } from "./iconTheme";
 import { TerminalEditor, type TerminalEditorState } from "./TerminalEditor";
 import type {
   GuiEventSender,
@@ -91,6 +92,7 @@ function formatDuration(sec: number): string {
 const ThunarView: React.FC<XfceAppContentProps> = ({ win, state, sendEvent, darkMode, uiMode }) => {
   const viewport = useViewport();
   const isMobileUi = (uiMode ?? (viewport.isMobile ? "mobile" : "desktop")) === "mobile";
+  const iconPalette = getIconThemePalette(state.xfconf.appearance.iconTheme, state.xfconf.appearance.folderColor);
   const d = win.data;
   const entries = (d.entries || []) as {
     name: string;
@@ -366,7 +368,14 @@ const ThunarView: React.FC<XfceAppContentProps> = ({ win, state, sendEvent, dark
                         className={`cursor-pointer ${sel ? "bg-[#3584e4] text-white" : "hover:bg-sky-500/10"}`}
                       >
                         <td className={`${isMobileUi ? "py-2" : "py-1"} px-2 flex items-center gap-2 min-w-0`}>
-                          {ent.isDir ? <Folder className={`${isMobileUi ? "w-4 h-4" : "w-3.5 h-3.5"} text-amber-400 shrink-0`} /> : <File className={`${isMobileUi ? "w-4 h-4" : "w-3.5 h-3.5"} opacity-75 shrink-0`} />}
+                          {ent.isDir ? (
+                            <Folder
+                              className={`${isMobileUi ? "w-4 h-4" : "w-3.5 h-3.5"} shrink-0`}
+                              style={{ color: sel ? "#ffffff" : iconPalette.folderColor, fill: sel ? "none" : iconPalette.folderFill }}
+                            />
+                          ) : (
+                            <File className={`${isMobileUi ? "w-4 h-4" : "w-3.5 h-3.5"} opacity-75 shrink-0`} />
+                          )}
                           <span className="truncate">{ent.name}</span>
                         </td>
                         <td className={`${isMobileUi ? "py-2" : "py-1"} px-2 font-mono tabular-nums whitespace-nowrap`}>{ent.isDir ? "--" : formatBytes(ent.size)}</td>
@@ -399,7 +408,10 @@ const ThunarView: React.FC<XfceAppContentProps> = ({ win, state, sendEvent, dark
                       }`}
                     >
                       {ent.isDir ? (
-                        <Folder className="w-8 h-8 text-amber-400" />
+                        <Folder
+                          className="w-8 h-8"
+                          style={{ color: sel ? "#ffffff" : iconPalette.folderColor, fill: sel ? "none" : iconPalette.folderFill }}
+                        />
                       ) : (
                         <File className="w-8 h-8 opacity-80" />
                       )}
@@ -1506,12 +1518,45 @@ const XfceSettingsView: React.FC<XfceAppContentProps> = ({ win, state, sendEvent
                   onChange={(e) => updateXfconf("xsettings", "/Net/IconThemeName", e.target.value)}
                   className="px-2.5 py-1.5 rounded border border-current/25 bg-transparent"
                 >
-                  {["elementary-xfce", "elementary-xfce-dark", "Papirus", "Papirus-Dark", "Adwaita"].map((ic) => (
+                  {["elementary-xfce", "elementary-xfce-dark", "Papirus", "Papirus-Dark", "Papirus-Light", "Adwaita"].map((ic) => (
                     <option key={ic} value={ic} className="text-slate-900">
                       {ic}
                     </option>
                   ))}
                 </select>
+                {snap.appearance.iconTheme.toLowerCase().startsWith("papirus") && (
+                  <div className="mt-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium">Papirus Folder Color</span>
+                      <span className="text-[11px] font-mono opacity-70">{snap.appearance.folderColor || "blue"}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.entries(PAPIRUS_FOLDER_HEX).map(([colorKey, meta]) => {
+                        const active = (snap.appearance.folderColor || "blue").toLowerCase() === colorKey;
+                        return (
+                          <button
+                            key={colorKey}
+                            type="button"
+                            onClick={() => updateXfconf("xsettings", "/Papirus/FolderColor", colorKey)}
+                            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] cursor-pointer ${
+                              active ? "border-sky-500 bg-sky-500/15 font-medium" : "border-current/15 hover:bg-sky-500/10"
+                            }`}
+                            title={`Apply ${meta.label} folders (papirus-folders -C ${colorKey})`}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: meta.main }}
+                            />
+                            <span>{meta.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="text-[11px] opacity-65">
+                      Syncs GTK 2/3/4 settings automatically. Pairs well with Arc-Dark or Greybird-dark.
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div>
