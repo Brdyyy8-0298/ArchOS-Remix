@@ -49,8 +49,39 @@ class ArchOSKernel:
 
         self.registry = CommandRegistry()
         self._register_all_commands()
+        self._ensure_builtin_installer()
 
         self.shell = ArchShell(self)
+
+    def _ensure_builtin_installer(self) -> None:
+        self.vfs.makedirs("/usr/bin", mode=0o755, uid=0, gid=0, exist_ok=True, bypass_perm=True)
+        if not self.vfs.exists("/usr/bin/archinstall"):
+            self.vfs.write_file(
+                "/usr/bin/archinstall",
+                "#!/usr/bin/archos-exec\n# package=archinstall version=3.0.2-1 command=archinstall\n",
+                mode=0o755,
+                uid=0,
+                gid=0,
+                bypass_perm=True,
+            )
+        self.vfs.makedirs("/usr/share/applications", mode=0o755, uid=0, gid=0, exist_ok=True, bypass_perm=True)
+        if not self.vfs.exists("/usr/share/applications/archinstall.desktop"):
+            self.vfs.write_file(
+                "/usr/share/applications/archinstall.desktop",
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=ArchOS Installer\n"
+                "GenericName=System Installer\n"
+                "Comment=Guided terminal-based Arch Linux system installer (archinstall)\n"
+                "Exec=archinstall\n"
+                "Icon=system-software-install\n"
+                "Terminal=false\n"
+                "Categories=System;Utility;\n",
+                mode=0o644,
+                uid=0,
+                gid=0,
+                bypass_perm=True,
+            )
 
     def _register_all_commands(self) -> None:
         register_filesystem_commands(self.registry)

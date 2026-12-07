@@ -6,8 +6,10 @@ import json
 import os
 import select
 import sys
+import time
 from typing import TYPE_CHECKING, Any
 
+from archos.applications.archinstall import ArchInstallerController, run_archinstall_tui
 from archos.applications.shelly import ShellyController
 from archos.core.exceptions import ShellExit
 from archos.desktop.papirus import (
@@ -56,6 +58,7 @@ def _run_web_xfce_loop(session: DesktopSession) -> str:
     in_buf = b""
     last_req_id: str | None = None
     _emit_gui_state(session.serialize())
+    last_tick = time.monotonic()
 
     try:
         while session.active:
@@ -67,7 +70,8 @@ def _run_web_xfce_loop(session: DesktopSession) -> str:
             except Exception:
                 stdin_fd = -1
 
-            rlist, _, _ = select.select(watch, [], [], 0.25)
+            timeout = 0.12 if session.installer.is_running() else 0.25
+            rlist, _, _ = select.select(watch, [], [], timeout)
             if stdin_fd >= 0 and stdin_fd in rlist:
                 raw_in = os.read(stdin_fd, 256)
                 if not raw_in or b"\x03" in raw_in:
@@ -75,6 +79,7 @@ def _run_web_xfce_loop(session: DesktopSession) -> str:
                     session.exit_action = "logout"
                     break
 
+            emitted = False
             if ev_fd in rlist:
                 chunk = os.read(ev_fd, 65536)
                 if not chunk:
@@ -94,11 +99,108 @@ def _run_web_xfce_loop(session: DesktopSession) -> str:
                     if session.active:
                         _emit_gui_state(session.serialize(), req_id=last_req_id)
                         last_req_id = None
+                        emitted = True
                     else:
                         break
+
+            now = time.monotonic()
+            dt = now - last_tick
+            last_tick = now
+            if session.active and session.installer.is_running():
+                prev_phase = session.installer.phase
+                if session.installer.tick(dt):
+                    if session.installer.phase == "completed" and prev_phase != "completed":
+                        session.sync_all()
+                        session.notify(
+                            "ArchOS Installed",
+                            f"System installed to {session.installer.config['targetRoot']} ({len(session.installer.tasks)} packages).",
+                        )
+                    elif session.installer.phase == "failed" and prev_phase != "failed":
+                        session.notify("Installer Error", session.installer.error_message or "Download failed.")
+                    if not emitted:
+                        _emit_gui_state(session.serialize())
     finally:
         _emit_gui_state({"mode": "none"}, req_id=last_req_id)
     return session.exit_action or "logout"
+
+
+def _run_web_archinstall_loop(ctrl: ArchInstallerController) -> int:
+    """Run standalone ArchOS Installer event loop over the PTY bridge GUI pipe."""
+    ev_fd = int(os.environ["ARCHOS_GUI_EVENT_FD"])
+    in_buf = b""
+    running = True
+    last_req_id: str | None = None
+    last_tick = time.monotonic()
+
+    def emit(req_id: str | None = None) -> None:
+        _emit_gui_state({"mode": "archinstall", "installer": ctrl.get_state()}, req_id=req_id)
+
+    emit()
+    try:
+        while running:
+            watch = [ev_fd]
+            try:
+                stdin_fd = sys.stdin.fileno()
+                if stdin_fd >= 0:
+                    watch.append(stdin_fd)
+            except Exception:
+                stdin_fd = -1
+
+            timeout = 0.12 if ctrl.is_running() else 0.25
+            rlist, _, _ = select.select(watch, [], [], timeout)
+            if stdin_fd >= 0 and stdin_fd in rlist:
+                raw_in = os.read(stdin_fd, 256)
+                if not raw_in or b"\x03" in raw_in:
+                    if ctrl.is_running():
+                        ctrl.cancel_install()
+                        emit()
+                    else:
+                        break
+
+            emitted = False
+            if ev_fd in rlist:
+                chunk = os.read(ev_fd, 65536)
+                if not chunk:
+                    break
+                in_buf += chunk
+                while b"\n" in in_buf:
+                    line, in_buf = in_buf.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        event = json.loads(line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    req_id = event.get("_reqId")
+                    last_req_id = str(req_id) if req_id is not None else None
+                    etype = event.get("type")
+                    payload = event.get("payload") or {}
+                    if etype == "installer.close":
+                        if ctrl.is_running():
+                            ctrl.cancel_install()
+                        running = False
+                        break
+                    if etype == "installer.action":
+                        act = str(payload.get("action", ""))
+                        res = ctrl.handle_action(act, payload)
+                        if act == "reboot" and res.get("ok"):
+                            emit(req_id=last_req_id)
+                            last_req_id = None
+                            running = False
+                            break
+                    emit(req_id=last_req_id)
+                    last_req_id = None
+                    emitted = True
+
+            now = time.monotonic()
+            dt = now - last_tick
+            last_tick = now
+            if running and ctrl.is_running():
+                if ctrl.tick(dt) and not emitted:
+                    emit()
+    finally:
+        _emit_gui_state({"mode": "none"}, req_id=last_req_id)
+    return 0
 
 
 def _run_web_shelly_loop(shelly: ShellyController) -> int:
@@ -1050,8 +1152,50 @@ def cmd_exo_open(args: list[str], ctx: ExecContext) -> int:
     return _start_xfce_session(ctx, initial_app="thunar", initial_args=args)
 
 
+def cmd_archinstall(args: list[str], ctx: ExecContext) -> int:
+    """Launch the interactive ArchOS guided system installer (TUI / XFCE window)."""
+    if "-h" in args or "--help" in args:
+        ctx.stdout.write(
+            "Usage: archinstall [--dry-run] [--version] [--help]\n"
+            "Launch the interactive ArchOS guided terminal system installer.\n"
+        )
+        return 0
+    if "-v" in args or "--version" in args:
+        ctx.stdout.write("archinstall 3.0.2-archos (ArchOS Guided System Installer)\n")
+        return 0
+
+    if "--dry-run" in args:
+        ctrl = ArchInstallerController(ctx.kernel)
+        plan = ctrl.resolve_plan()
+        ctx.stdout.write(
+            f"ArchOS Installer Dry Run — Profile: {ctrl.config['desktop']}, "
+            f"Host: {ctrl.config['hostname']}, FS: {ctrl.config['filesystem']}, "
+            f"Boot: {ctrl.config['bootMode'].upper()}/{ctrl.config['bootloader']}\n"
+            f"Packages: {plan['packageCount']} ({plan['explicitCount']} selected/profile, "
+            f"{plan['dependencyCount']} dependencies)\n"
+            f"Download: {plan['totalDownloadSize']} | Installed: {plan['totalInstalledSize']} | "
+            f"Est. duration: {plan['estTotalFormatted']}\n"
+        )
+        return 0
+
+    active_sess = getattr(ctx.kernel, "_active_desktop_session", None)
+    if active_sess is not None and active_sess.active:
+        active_sess.launch_app("archinstall")
+        return 0
+
+    ctrl = ArchInstallerController(ctx.kernel)
+    user = ctx.kernel.users.current_user
+    pid = ctx.kernel.processes.spawn(user.username, "archinstall", "/usr/bin/archinstall")
+    try:
+        if _has_web_bridge():
+            return _run_web_archinstall_loop(ctrl)
+        return run_archinstall_tui(ctrl)
+    finally:
+        ctx.kernel.processes.terminate(pid)
+
+
 def register_desktop_commands(registry: CommandRegistry) -> None:
-    """Register Xorg, XFCE4, xfconf, and Shelly commands."""
+    """Register Xorg, XFCE4, xfconf, Shelly, and archinstall commands."""
     registry.register_many(("startx", "startx.sh", "xinit"), cmd_startx, "Start Xorg / XFCE desktop session", "desktop")
     registry.register("Xorg", cmd_xorg, "X.Org X Server", "desktop")
     registry.register_many(("startxfce4", "xfce4-session"), cmd_startxfce4, "Start XFCE4 desktop session", "desktop")
@@ -1066,6 +1210,7 @@ def register_desktop_commands(registry: CommandRegistry) -> None:
     registry.register("xfce-fix-touchscreen", cmd_xfce_fix_touchscreen, "Diagnose and permanently fix XFCE touchscreen input", "desktop")
     registry.register("exo-open", cmd_exo_open, "Open files and applications via XFCE", "desktop")
     registry.register("shelly", cmd_shelly, "Shelly GUI Application Store", "desktop")
+    registry.register("archinstall", cmd_archinstall, "Guided terminal-based ArchOS system installer", "desktop")
 
     xfce_apps = [
         "xfce4-panel",

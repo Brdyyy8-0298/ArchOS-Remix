@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any
 
+from archos.applications.archinstall import ArchInstallerController
 from archos.applications.shelly import ShellyController
 from archos.desktop.apps import (
     build_mousepad_data,
@@ -128,6 +129,7 @@ class DesktopSession:
         ws_count = int(self.xfconf.get_property("xfwm4", "/general/workspace_count", 4))
         self.wm = Xfwm4WindowManager(workspace_count=ws_count)
         self.shelly = ShellyController(kernel)
+        self.installer = ArchInstallerController(kernel)
 
         self.active = True
         self.logout_prompt = False
@@ -195,6 +197,14 @@ class DesktopSession:
                     "kind": "trash",
                 }
             )
+        icons.append(
+            {
+                "id": "installer",
+                "name": "ArchOS Installer",
+                "path": "/usr/share/applications/archinstall.desktop",
+                "kind": "installer",
+            }
+        )
 
         desktop_dir = f"{user.home}/Desktop"
         if snap["showDesktopFiles"] and vfs.isdir(desktop_dir):
@@ -218,6 +228,13 @@ class DesktopSession:
 
     def _is_command_installed(self, cmd: str) -> bool:
         return self.kernel.vfs.isfile(f"/usr/bin/{cmd}")
+
+    def _notify_missing_package(self, cmd: str, pkg_hint: str | None = None) -> None:
+        pkg = pkg_hint or cmd
+        self.notify(
+            "Package Missing",
+            f"'{cmd}' is not installed. Run: sudo pacman -S {pkg}",
+        )
 
     def launch_app(self, exec_or_id: str, args: list[str] | None = None) -> WindowState | None:
         """Launch an installed XFCE / desktop / Shelly application window."""
@@ -268,6 +285,7 @@ class DesktopSession:
 
         if cmd == "xfce4-power-manager-settings" or cmd == "xfce4-power-manager":
             if not self._is_command_installed("xfce4-power-manager"):
+                self._notify_missing_package("xfce4-power-manager")
                 return None
             for w in self.wm.windows:
                 if w.app_id == "xfce4-power-manager":
@@ -285,6 +303,7 @@ class DesktopSession:
 
         if cmd == "thunar":
             if not self._is_command_installed("thunar"):
+                self._notify_missing_package("thunar")
                 return None
             target = extra_args[0] if extra_args else None
             data = build_thunar_data(self, target)
@@ -300,6 +319,7 @@ class DesktopSession:
 
         if cmd == "mousepad":
             if not self._is_command_installed("mousepad"):
+                self._notify_missing_package("mousepad")
                 return None
             target = extra_args[0] if extra_args else None
             data = build_mousepad_data(self, target)
@@ -315,6 +335,7 @@ class DesktopSession:
 
         if cmd == "xfce4-terminal":
             if not self._is_command_installed("xfce4-terminal"):
+                self._notify_missing_package("xfce4-terminal")
                 return None
             cwd = None
             for a in extra_args:
@@ -333,6 +354,7 @@ class DesktopSession:
 
         if cmd in ("xfce4-appfinder", "xfrun4"):
             if not self._is_command_installed(cmd):
+                self._notify_missing_package(cmd, "xfce4-appfinder")
                 return None
             for w in self.wm.windows:
                 if w.app_id == "xfce4-appfinder":
@@ -349,6 +371,7 @@ class DesktopSession:
 
         if cmd == "xfce4-taskmanager":
             if not self._is_command_installed("xfce4-taskmanager"):
+                self._notify_missing_package("xfce4-taskmanager")
                 return None
             for w in self.wm.windows:
                 if w.app_id == "xfce4-taskmanager":
@@ -366,6 +389,7 @@ class DesktopSession:
 
         if cmd == "ristretto":
             if not self._is_command_installed("ristretto"):
+                self._notify_missing_package("ristretto")
                 return None
             target = extra_args[0] if extra_args else None
             return self.wm.open_window(
@@ -379,6 +403,7 @@ class DesktopSession:
 
         if cmd == "parole":
             if not self._is_command_installed("parole"):
+                self._notify_missing_package("parole")
                 return None
             target = extra_args[0] if extra_args else None
             return self.wm.open_window(
@@ -392,6 +417,7 @@ class DesktopSession:
 
         if cmd == "orage":
             if not self._is_command_installed("orage"):
+                self._notify_missing_package("orage")
                 return None
             for w in self.wm.windows:
                 if w.app_id == "orage":
@@ -408,6 +434,7 @@ class DesktopSession:
 
         if cmd == "xfce4-screenshooter":
             if not self._is_command_installed("xfce4-screenshooter"):
+                self._notify_missing_package("xfce4-screenshooter")
                 return None
             return self.wm.open_window(
                 app_id="xfce4-screenshooter",
@@ -420,7 +447,7 @@ class DesktopSession:
 
         if cmd == "shelly":
             if not self._is_command_installed("shelly"):
-                self.notify("Package Missing", "Shelly is not installed. Run: sudo pacman -S shelly")
+                self._notify_missing_package("shelly")
                 return None
             for w in self.wm.windows:
                 if w.app_id == "shelly":
@@ -432,6 +459,20 @@ class DesktopSession:
                 icon="system-software-install",
                 width=960,
                 height=600,
+                data={},
+            )
+
+        if cmd == "archinstall":
+            for w in self.wm.windows:
+                if w.app_id == "archinstall":
+                    self.wm.focus(w.id)
+                    return w
+            return self.wm.open_window(
+                app_id="archinstall",
+                title="ArchOS Installer — archinstall",
+                icon="utilities-terminal",
+                width=980,
+                height=620,
                 data={},
             )
 
@@ -460,6 +501,126 @@ class DesktopSession:
                 "status": f"Simulated graphical session for /usr/bin/{cmd}",
             },
         )
+
+    def handle_click(
+        self,
+        x: int,
+        y: int,
+        target: dict[str, Any] | None = None,
+        regions: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve and dispatch a 1-based terminal mouse click on a panel, dock, modal, or desktop widget."""
+        resolved: dict[str, Any] | None = target
+        if resolved is None and regions:
+            best = None
+            best_layer = -10**9
+            for reg in regions:
+                contains_fn = getattr(reg, "contains", None)
+                if callable(contains_fn):
+                    hit = bool(contains_fn(x, y))
+                    layer = int(getattr(reg, "layer", 0))
+                    cand = {
+                        "id": getattr(reg, "id", ""),
+                        "label": getattr(reg, "label", ""),
+                        "action": getattr(reg, "action", ""),
+                        "payload": getattr(reg, "payload", {}) or {},
+                    }
+                elif isinstance(reg, dict):
+                    x1 = int(reg.get("x1", 0))
+                    y1 = int(reg.get("y1", 0))
+                    x2 = int(reg.get("x2", -1))
+                    y2 = int(reg.get("y2", -1))
+                    hit = x1 <= x <= x2 and y1 <= y <= y2
+                    layer = int(reg.get("layer", 0))
+                    cand = reg
+                else:
+                    continue
+                if hit and layer >= best_layer:
+                    best = cand
+                    best_layer = layer
+            resolved = best
+
+        if not resolved:
+            return {"handled": False, "action": None, "x": x, "y": y, "message": ""}
+
+        action = str(resolved.get("action", "")).strip()
+        payload = resolved.get("payload") or {}
+        label = str(resolved.get("label", action or "button"))
+        region_id = str(resolved.get("id", ""))
+        result: dict[str, Any] = {
+            "handled": True,
+            "id": region_id,
+            "label": label,
+            "action": action,
+            "x": x,
+            "y": y,
+            "message": "",
+        }
+
+        if action in ("toggle_menu", "toggle_tray", "toggle_clock", "dismiss_modal"):
+            return result
+
+        if action == "launch_app":
+            cmd = str(payload.get("exec", "")).strip()
+            args = payload.get("args")
+            before_notes = len(self.notifications)
+            win = self.launch_app(cmd, args) if cmd else None
+            if win is not None:
+                result["winId"] = win.id
+                result["message"] = f"Launched {win.title}"
+            elif self.logout_prompt and cmd == "xfce4-session-logout":
+                result["message"] = "Logout requested"
+            else:
+                if len(self.notifications) == before_notes:
+                    self.notify("Launch Unavailable", f"'{cmd or label}' is not installed or has no handler.")
+                latest = self.notifications[-1] if self.notifications else None
+                result["message"] = latest["body"] if latest else f"Unable to launch {label}"
+                result["missing"] = True
+        elif action == "toggle_task":
+            win_id = str(payload.get("winId", ""))
+            self.wm.toggle_minimize_or_focus(win_id)
+            win = self.wm.get(win_id)
+            if win:
+                result["message"] = f"{'Minimized' if win.minimized else 'Focused'} {win.title}"
+        elif action == "focus_window":
+            win_id = str(payload.get("winId", ""))
+            self.wm.focus(win_id)
+        elif action == "minimize_window":
+            win_id = str(payload.get("winId", ""))
+            self.wm.minimize(win_id)
+            result["message"] = "Window minimized"
+        elif action == "close_window":
+            win_id = str(payload.get("winId", ""))
+            self.wm.close(win_id)
+            result["message"] = "Window closed"
+        elif action == "switch_workspace":
+            ws_idx = int(payload.get("workspace", 0))
+            self.wm.switch_workspace(ws_idx)
+            result["message"] = f"Workspace {self.wm.active_workspace + 1}"
+        elif action == "open_desktop_icon":
+            self.dispatch_event({"type": "desktop.openIcon", "payload": payload})
+            result["message"] = f"Opened {payload.get('name', label)}"
+            return result
+        elif action == "clear_notifications":
+            self.notifications.clear()
+            result["message"] = "Notifications cleared"
+        elif action == "logout":
+            self.active = False
+            self.exit_action = "logout"
+            result["message"] = "Logging out..."
+            return result
+        elif action == "window_body":
+            win_id = str(payload.get("winId", ""))
+            if win_id:
+                self.wm.focus(win_id)
+        else:
+            self.notify("Action Unavailable", f"No handler registered for '{label}' ({action or 'unmapped'}).")
+            result["message"] = f"Action unavailable: {label}"
+            result["unmapped"] = True
+
+        if self.active:
+            self.sync_all()
+        return result
 
     def dispatch_event(self, event: dict[str, Any]) -> None:
         """Process a desktop/WM/app/shelly event from TUI or Web GUI."""
@@ -524,7 +685,9 @@ class DesktopSession:
         elif etype == "desktop.openIcon":
             path = str(payload.get("path", ""))
             kind = str(payload.get("kind", ""))
-            if kind in ("home", "filesystem", "trash", "folder") or self.kernel.vfs.isdir(path):
+            if kind == "installer" or path.endswith("archinstall.desktop"):
+                self.launch_app("archinstall")
+            elif kind in ("home", "filesystem", "trash", "folder") or self.kernel.vfs.isdir(path):
                 self.launch_app("thunar", args=[path])
             elif path.lower().endswith((".svg", ".png", ".jpg", ".jpeg")):
                 self.launch_app("ristretto", args=[path])
@@ -578,6 +741,20 @@ class DesktopSession:
         # Shelly actions
         elif etype == "shelly.action":
             self.shelly.handle_action(str(payload.get("action", "")), payload)
+
+        # ArchOS Installer (archinstall) actions
+        elif etype == "installer.action":
+            act = str(payload.get("action", ""))
+            res = self.installer.handle_action(act, payload)
+            if act == "reboot" and res.get("ok"):
+                prof = res.get("profile") or {}
+                self.notify(
+                    "Simulated Reboot Complete",
+                    f"Booted {prof.get('desktopName', 'ArchOS')} on host '{prof.get('hostname', 'archlinux')}' ({prof.get('packageCount', 0)} packages).",
+                )
+                if res.get("exitToCli"):
+                    self.exit_action = "logout"
+                    self.active = False
 
         # Session / Logout
         elif etype == "session.requestLogout":
@@ -673,4 +850,5 @@ class DesktopSession:
             "notifications": self.notifications,
             "logoutPrompt": self.logout_prompt,
             "shelly": self.shelly.get_state(),
+            "installer": self.installer.get_state(),
         }

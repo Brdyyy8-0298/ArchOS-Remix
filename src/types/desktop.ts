@@ -92,7 +92,163 @@ export interface XfceDesktopIcon {
   id: string;
   name: string;
   path: string;
-  kind: "home" | "filesystem" | "trash" | "folder" | "file";
+  kind: "home" | "filesystem" | "trash" | "folder" | "file" | "installer";
+}
+
+export interface ArchInstallerPackageTask {
+  name: string;
+  version: string;
+  repo: string;
+  description: string;
+  downloadKb: number;
+  downloadSize: string;
+  installedKb: number;
+  installedSize: string;
+  depends: string[];
+  reason: string;
+  status: string;
+  downloadedKb: number;
+  downloadPct: number;
+  installPct: number;
+  downloadDurationSec: number;
+  installDurationSec: number;
+  retries: number;
+  error: string;
+  alreadyInDb: boolean;
+}
+
+export interface ArchInstallerState {
+  phase: "idle" | "partitioning" | "downloading" | "installing" | "configuring" | "hooks" | "completed" | "cancelled" | "failed";
+  running: boolean;
+  config: {
+    hostname: string;
+    username: string;
+    userPassword: string;
+    rootPassword: string;
+    userPasswordSet?: boolean;
+    rootPasswordSet?: boolean;
+    timezone: string;
+    locale: string;
+    keymap: string;
+    arch: string;
+    bootMode: "uefi" | "bios";
+    bootloader: string;
+    kernel: string;
+    enableOsProber: boolean;
+    kernelParams: string;
+    filesystem: string;
+    swapMode: string;
+    swapSizeGb: number;
+    rootSizeGb: number;
+    separateHome: boolean;
+    homeSizeGb: number;
+    diskDevice: string;
+    targetRoot: string;
+    desktop: string;
+    selectedPackages: string[];
+    downloadSpeedPreset: string;
+    customDownloadKibS: number;
+    installSpeedPreset: string;
+    customInstallKibS: number;
+    simulateFailures: boolean;
+  };
+  partitions: { device: string; mount: string; fs: string; size: string; flags: string }[];
+  effectiveDownloadSpeed: string;
+  effectiveInstallSpeed: string;
+  plan: {
+    packageCount: number;
+    explicitCount: number;
+    dependencyCount: number;
+    additionalDependencies: string[];
+    conflicts: string[];
+    missing: string[];
+    totalDownloadKb: number;
+    totalDownloadSize: string;
+    totalInstalledKb: number;
+    totalInstalledSize: string;
+    estDownloadSec: number;
+    estInstallSec: number;
+    estTotalSec: number;
+    estTotalFormatted: string;
+    packages: ArchInstallerPackageTask[];
+  };
+  progress: {
+    overallPct: number;
+    downloadPct: number;
+    installPct: number;
+    totalPackages: number;
+    downloadedPackages: number;
+    completedPackages: number;
+    remainingPackages: number;
+    totalDownloadKb: number;
+    downloadedKb: number;
+    totalDownloadSize: string;
+    downloadedSize: string;
+    totalInstalledKb: number;
+    installedKb: number;
+    totalInstalledSize: string;
+    currentSpeedKibS: number;
+    currentSpeedFormatted: string;
+    currentPackage: ArchInstallerPackageTask | null;
+    currentPackageEta: string;
+    etaSec: number;
+    etaFormatted: string;
+    elapsedSec: number;
+    elapsedFormatted: string;
+    substepLabel: string;
+  };
+  tasks: ArchInstallerPackageTask[];
+  logs: string[];
+  errorMessage: string;
+  failedPackage: string;
+  generatedFiles: string[];
+  installedDbCount: number;
+  rebootedProfile: {
+    hostname: string;
+    username: string;
+    desktop: string;
+    desktopName: string;
+    kernel: string;
+    filesystem: string;
+    bootloader: string;
+    bootMode: string;
+    packageCount: number;
+    targetRoot: string;
+  } | null;
+  options: {
+    timezones: string[];
+    locales: string[];
+    keymaps: string[];
+    architectures: string[];
+    bootloaders: { id: string; name: string; modes: string[]; desc: string }[];
+    kernels: { id: string; name: string; desc: string }[];
+    filesystems: { id: string; name: string; desc: string; tool: string }[];
+    swapModes: { id: string; name: string; desc: string }[];
+    desktops: { id: string; name: string; desc: string; dm: string }[];
+    downloadSpeedPresets: { id: string; label: string; kib_s: number }[];
+    customSpeedSamples: { label: string; kib_s: number }[];
+    installSpeedPresets: { id: string; label: string; kib_s: number }[];
+    categories: {
+      id: string;
+      name: string;
+      selectedCount: number;
+      packages: {
+        name: string;
+        version: string;
+        description: string;
+        repo: string;
+        downloadKb: number;
+        downloadSize: string;
+        installedKb: number;
+        installedSize: string;
+        estDuration: string;
+        depends: string[];
+        conflicts: string[];
+        selected: boolean;
+        installed: boolean;
+      }[];
+    }[];
+  };
 }
 
 export interface XfceAppEntry {
@@ -187,11 +343,13 @@ export interface XfceGuiState {
   notifications: { id: string; title: string; body: string; time: string }[];
   logoutPrompt: boolean;
   shelly: ShellyState;
+  installer: ArchInstallerState;
 }
 
 export type ArchGuiState =
   | { mode: "none" }
   | { mode: "shelly"; shelly: ShellyState }
+  | { mode: "archinstall"; installer: ArchInstallerState }
   | XfceGuiState;
 
 export type GuiEventSender = (type: string, payload?: Record<string, unknown>) => void;

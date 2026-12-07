@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import select
 import shutil
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Iterator
 
 try:
@@ -15,6 +17,72 @@ try:
     HAS_TERMIOS = True
 except ImportError:
     HAS_TERMIOS = False
+
+
+_SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
+
+
+@dataclass(frozen=True)
+class MouseEvent:
+    """Parsed ANSI terminal mouse event using 1-based inclusive coordinates."""
+
+    button: int
+    x: int
+    y: int
+    kind: str  # "BUTTON_PRESS" | "BUTTON_RELEASE" | "SCROLL_UP" | "SCROLL_DOWN" | "MOVE"
+    shift: bool = False
+    alt: bool = False
+    ctrl: bool = False
+
+
+def parse_mouse_event(seq: str | bytes) -> MouseEvent | None:
+    """Parse an ANSI SGR 1006 or X10/1000 mouse tracking sequence into a MouseEvent.
+
+    Coordinates are returned as 1-based terminal columns (x) and rows (y),
+    matching ANSI cursor positioning (``\\033[row;colH``).
+    """
+    if isinstance(seq, bytes):
+        if len(seq) == 6 and seq.startswith(b"\x1b[M"):
+            cb = seq[3] - 32
+            cx = seq[4] - 32
+            cy = seq[5] - 32
+            return _decode_mouse_bits(cb, max(1, cx), max(1, cy), is_release=(cb & 3) == 3)
+        text = seq.decode("latin-1", errors="ignore")
+    else:
+        text = seq
+
+    m = _SGR_MOUSE_RE.match(text)
+    if m:
+        cb = int(m.group(1))
+        cx = max(1, int(m.group(2)))
+        cy = max(1, int(m.group(3)))
+        is_release = m.group(4) == "m"
+        return _decode_mouse_bits(cb, cx, cy, is_release=is_release)
+
+    if len(text) == 6 and text.startswith("\x1b[M"):
+        cb = ord(text[3]) - 32
+        cx = ord(text[4]) - 32
+        cy = ord(text[5]) - 32
+        return _decode_mouse_bits(cb, max(1, cx), max(1, cy), is_release=(cb & 3) == 3)
+
+    return None
+
+
+def _decode_mouse_bits(cb: int, x: int, y: int, *, is_release: bool) -> MouseEvent:
+    shift = bool(cb & 4)
+    alt = bool(cb & 8)
+    ctrl = bool(cb & 16)
+    is_motion = bool(cb & 32)
+    is_wheel = bool(cb & 64)
+    btn_low = cb & 3
+    if is_wheel:
+        kind = "SCROLL_UP" if btn_low == 0 else "SCROLL_DOWN"
+        return MouseEvent(button=btn_low, x=x, y=y, kind=kind, shift=shift, alt=alt, ctrl=ctrl)
+    if is_motion:
+        return MouseEvent(button=btn_low, x=x, y=y, kind="MOVE", shift=shift, alt=alt, ctrl=ctrl)
+    if is_release:
+        return MouseEvent(button=btn_low, x=x, y=y, kind="BUTTON_RELEASE", shift=shift, alt=alt, ctrl=ctrl)
+    return MouseEvent(button=btn_low, x=x, y=y, kind="BUTTON_PRESS", shift=shift, alt=alt, ctrl=ctrl)
 
 
 class ANSI:
@@ -59,6 +127,8 @@ class ANSI:
     ALT_SCREEN_OFF = "\033[?1049l"
     HIDE_CURSOR = "\033[?25l"
     SHOW_CURSOR = "\033[?25h"
+    MOUSE_ON = "\033[?1000h\033[?1006h"
+    MOUSE_OFF = "\033[?1006l\033[?1000l"
 
     @staticmethod
     def move_to(row: int, col: int) -> str:
@@ -110,7 +180,7 @@ def raw_terminal_mode() -> Iterator[bool]:
 
 
 def read_key(timeout: float | None = None) -> str | None:
-    """Read a single keypress or ANSI escape sequence from stdin in raw mode."""
+    """Read a single keypress or ANSI escape sequence (including mouse) from stdin in raw mode."""
     if not is_interactive_tty():
         ch = sys.stdin.read(1)
         return ch if ch else None
@@ -131,14 +201,24 @@ def read_key(timeout: float | None = None) -> str | None:
             return "ESC"
         seq = b1
         while True:
-            ready, _, _ = select.select([fd], [], [], 0.01)
+            ready, _, _ = select.select([fd], [], [], 0.015)
             if not ready:
                 break
             nxt = os.read(fd, 1)
             if not nxt:
                 break
             seq += nxt
-            if len(seq) >= 6 or (64 <= nxt[0] <= 126 and len(seq) > 2):
+            # X10 / 1000 legacy mouse packet: \x1b[M + 3 coordinate bytes (6 bytes total)
+            if seq.startswith(b"\x1b[M"):
+                if len(seq) >= 6:
+                    return seq.decode("latin-1")
+                continue
+            # SGR 1006 extended mouse packet: \x1b[<btn;x;yM or m (up to 32 bytes)
+            if seq.startswith(b"\x1b[<"):
+                if nxt in (b"M", b"m") or len(seq) >= 32:
+                    break
+                continue
+            if len(seq) >= 12 or (64 <= nxt[0] <= 126 and len(seq) > 2):
                 break
         mapping = {
             b"\x1b[A": "UP",

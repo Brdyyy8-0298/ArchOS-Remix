@@ -1365,6 +1365,14 @@ export const XfceDesktop: React.FC<XfceDesktopProps> = ({ state, sendEvent, sess
                 )}
                 {ic.kind === "filesystem" && <HardDrive style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-slate-200 drop-shadow" />}
                 {ic.kind === "trash" && <Trash2 style={{ width: sz * 0.72, height: sz * 0.72 }} className="text-slate-200 drop-shadow" />}
+                {ic.kind === "installer" && (
+                  <div
+                    style={{ width: sz * 0.76, height: sz * 0.76 }}
+                    className="rounded-lg bg-[#0f2940] border border-[#1793d1] flex items-center justify-center shadow"
+                  >
+                    <Terminal style={{ width: sz * 0.48, height: sz * 0.48 }} className="text-[#38bdf8]" />
+                  </div>
+                )}
                 {ic.kind === "folder" && (
                   <Folder
                     style={{

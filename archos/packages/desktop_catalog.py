@@ -771,6 +771,29 @@ def build_desktop_packages() -> list[PackageSpec]:
             },
             url="https://archos.local/shelly",
         ),
+        _p(
+            "archinstall",
+            "3.0.2-1",
+            "Guided terminal-based Arch Linux system installer for ArchOS",
+            repo="extra",
+            depends=("python", "pacman"),
+            inst_kb=3120,
+            dl_kb=740,
+            lic="GPL-3.0-or-later",
+            cat="system",
+            cmds=("archinstall",),
+            files={
+                "/usr/share/applications/archinstall.desktop": _desktop(
+                    "ArchOS Installer",
+                    "System Installer",
+                    "Guided terminal-based Arch Linux system installer (archinstall)",
+                    "archinstall",
+                    "system-software-install",
+                    "System;Utility;",
+                ),
+            },
+            url="https://archinstall.archlinux.page/",
+        ),
     ]
 
 

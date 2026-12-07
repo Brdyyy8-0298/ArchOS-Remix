@@ -52,6 +52,7 @@ import {
 import { useViewport } from "../../hooks/useViewport";
 import { useTerminalInputBridge } from "../../hooks/useTerminalInputBridge";
 import { ShellyStore } from "../shelly/ShellyStore";
+import { ArchInstallerTui } from "../installer/ArchInstallerTui";
 import { FirefoxView, GimpView, type UiLayoutMode } from "./DesktopAppsExtra";
 import { getIconThemePalette, PAPIRUS_FOLDER_HEX } from "./iconTheme";
 import { TerminalEditor, type TerminalEditorState } from "./TerminalEditor";
@@ -2640,6 +2641,16 @@ export const XfceAppWindowBody: React.FC<XfceAppContentProps> = (props) => {
           uiMode={uiMode}
           onAction={(action, payload) => sendEvent("shelly.action", { action, ...(payload || {}) })}
           onLaunchApp={(cmd) => sendEvent("app.launch", { exec: cmd })}
+        />
+      );
+    case "archinstall":
+      return (
+        <ArchInstallerTui
+          state={state.installer}
+          uiMode={uiMode}
+          onAction={(action, payload) => sendEvent("installer.action", { action, ...(payload || {}) })}
+          onClose={() => sendEvent("wm.close", { winId: win.id })}
+          onOpenFiles={(path) => sendEvent("app.launch", { exec: "thunar", args: [path] })}
         />
       );
     case "firefox":

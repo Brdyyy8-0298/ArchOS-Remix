@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowDown, RotateCcw, BookOpen, X, Terminal as TerminalIcon, Monitor, Smartphone } from "lucide-react";
 import { ShellyStore } from "./components/shelly/ShellyStore";
+import { ArchInstallerTui } from "./components/installer/ArchInstallerTui";
 import { XfceDesktop } from "./components/xfce/XfceDesktop";
 import type { UiLayoutMode } from "./components/xfce/DesktopAppsExtra";
 import { useViewport } from "./hooks/useViewport";
@@ -734,6 +735,18 @@ export default function App() {
         }
         onAction={(action, payload) => sendGuiEvent("shelly.action", { action, ...(payload || {}) })}
         onCloseStandalone={() => sendGuiEvent("shelly.close")}
+      />
+    );
+  }
+
+  if (guiState.mode === "archinstall") {
+    return (
+      <ArchInstallerTui
+        state={guiState.installer}
+        standalone
+        uiMode={viewport.isMobile ? "mobile" : "desktop"}
+        onAction={(action, payload) => sendGuiEvent("installer.action", { action, ...(payload || {}) })}
+        onClose={() => sendGuiEvent("installer.close")}
       />
     );
   }
